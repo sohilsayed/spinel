@@ -1,0 +1,15 @@
+spinel
+spinel.exe
+test_core
+test_core.exe
+*.class
+*.obj
+*.o
+build/
+out/
+.spinel/
+build-graph.json
+*.log
+*.apk
+*.idsig
+*.keystore

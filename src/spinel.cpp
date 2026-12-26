@@ -1,0 +1,2124 @@
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+using sock_t = SOCKET;
+static constexpr sock_t INVALID_SOCK = INVALID_SOCKET;
+static void close_sock(sock_t s) { closesocket(s); }
+static constexpr const char* CP_SEP = ";";
+#else
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using sock_t = int;
+static constexpr sock_t INVALID_SOCK = -1;
+static void close_sock(sock_t s) { close(s); }
+static constexpr const char* CP_SEP = ":";
+#endif
+
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <sys/sysctl.h>
+#endif
+
+#include "android_tools.hpp"
+#include "hash.hpp"
+#include "json.hpp"
+#include "process.hpp"
+#include "tasks.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+struct HostProfile {
+    unsigned int cores = 2;
+    uint64_t total_ram_mb = 4096;
+    int backend_threads = 1;
+};
+
+static HostProfile detect_host() {
+    HostProfile hp;
+    unsigned int c = std::thread::hardware_concurrency();
+    hp.cores = (c > 0) ? c : 2;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        hp.total_ram_mb = static_cast<uint64_t>(ms.ullTotalPhys / (1024ULL * 1024ULL));
+    }
+#elif defined(__linux__)
+    std::ifstream mi("/proc/meminfo");
+    std::string key, unit;
+    uint64_t kb = 0;
+    while (mi >> key >> kb >> unit) {
+        if (key == "MemTotal:") { hp.total_ram_mb = kb / 1024; break; }
+    }
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) {
+        hp.total_ram_mb = mem / (1024 * 1024);
+    }
+#endif
+    // Default to 1 backend thread for deterministic, race-free JVM IR codegen
+    // (Kotlin 2.4.0's experimental -Xbackend-threads>1 has an ArrayList race in JvmIrCodegenFactory).
+    // Override via --backend-threads <N>.
+    hp.backend_threads = 1;
+    return hp;
+}
+
+static std::string env_or_empty(const char* name) {
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+static fs::path get_exe_dir() {
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) return fs::path(buf).parent_path();
+#elif defined(__linux__)
+    char buf[4096];
+    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len > 0) { buf[len] = '\0'; return fs::path(buf).parent_path(); }
+#elif defined(__APPLE__)
+    char buf[4096];
+    uint32_t sz = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &sz) == 0) return fs::path(buf).parent_path();
+#endif
+    return fs::current_path();
+}
+
+static fs::path default_cache_root() {
+#ifdef _WIN32
+    std::string local = env_or_empty("LOCALAPPDATA");
+    if (!local.empty()) return fs::path(local) / "spinel";
+    std::string prof = env_or_empty("USERPROFILE");
+    if (!prof.empty()) return fs::path(prof) / ".spinel";
+#else
+    std::string home = env_or_empty("HOME");
+    if (!home.empty()) return fs::path(home) / ".cache" / "spinel";
+#endif
+    return fs::temp_directory_path() / "spinel";
+}
+
+static fs::path default_cache_dir() {
+    return default_cache_root() / "dex-cache";
+}
+
+static std::string detect_android_sdk() {
+    for (const char* var : {"ANDROID_HOME", "ANDROID_SDK_ROOT"}) {
+        std::string v = env_or_empty(var);
+        if (!v.empty() && fs::is_directory(v)) return v;
+    }
+#ifdef _WIN32
+    std::string local = env_or_empty("LOCALAPPDATA");
+    if (!local.empty()) {
+        fs::path p = fs::path(local) / "Android" / "Sdk";
+        if (fs::is_directory(p)) return p.string();
+    }
+#else
+    std::string home = env_or_empty("HOME");
+    if (!home.empty()) {
+        for (const auto& sub : {"Android/Sdk", "Library/Android/sdk"}) {
+            fs::path p = fs::path(home) / sub;
+            if (fs::is_directory(p)) return p.string();
+        }
+    }
+#endif
+    return "";
+}
+
+static std::string detect_build_tools(const std::string& sdk_dir) {
+    if (sdk_dir.empty()) return "";
+    fs::path bt = fs::path(sdk_dir) / "build-tools";
+    if (!fs::is_directory(bt)) return "";
+    std::vector<std::string> vers;
+    for (const auto& e : fs::directory_iterator(bt)) {
+        if (e.is_directory() && fs::is_regular_file(e.path() / "lib" / "d8.jar")) {
+            vers.push_back(e.path().filename().string());
+        }
+    }
+    if (vers.empty()) return "";
+    std::sort(vers.begin(), vers.end());
+    return (bt / vers.back()).string();
+}
+
+static std::string detect_android_jar(const std::string& sdk_dir, const std::string& compile_sdk) {
+    if (sdk_dir.empty()) return "";
+    fs::path plats = fs::path(sdk_dir) / "platforms";
+    if (!fs::is_directory(plats)) return "";
+    if (!compile_sdk.empty()) {
+        fs::path exact = plats / ("android-" + compile_sdk) / "android.jar";
+        if (fs::is_regular_file(exact)) return exact.string();
+    }
+    std::vector<std::string> dirs;
+    for (const auto& e : fs::directory_iterator(plats)) {
+        if (e.is_directory() && fs::is_regular_file(e.path() / "android.jar")) {
+            dirs.push_back(e.path().filename().string());
+        }
+    }
+    if (dirs.empty()) return "";
+    std::sort(dirs.begin(), dirs.end());
+    return (plats / dirs.back() / "android.jar").string();
+}
+
+static std::string detect_debug_keystore() {
+#ifdef _WIN32
+    std::string home = env_or_empty("USERPROFILE");
+#else
+    std::string home = env_or_empty("HOME");
+#endif
+    if (home.empty()) return "";
+    fs::path ks = fs::path(home) / ".android" / "debug.keystore";
+    return fs::is_regular_file(ks) ? ks.string() : "";
+}
+
+static fs::path find_first_jar_in(const fs::path& dir) {
+    if (!fs::is_directory(dir)) return {};
+    for (const auto& e : fs::recursive_directory_iterator(dir)) {
+        if (e.is_regular_file() && e.path().extension() == ".jar") {
+            std::string name = e.path().filename().string();
+            if (name.find("-sources.jar") == std::string::npos &&
+                name.find("-javadoc.jar") == std::string::npos) {
+                return e.path();
+            }
+        }
+    }
+    return {};
+}
+
+static std::vector<fs::path> gradle_home_candidates() {
+    std::vector<fs::path> gradle_homes;
+    std::string guh = env_or_empty("GRADLE_USER_HOME");
+    if (!guh.empty()) gradle_homes.push_back(fs::path(guh));
+#ifdef _WIN32
+    std::string prof = env_or_empty("USERPROFILE");
+    if (!prof.empty()) gradle_homes.push_back(fs::path(prof) / ".gradle");
+#else
+    std::string home = env_or_empty("HOME");
+    if (!home.empty()) gradle_homes.push_back(fs::path(home) / ".gradle");
+#endif
+    return gradle_homes;
+}
+
+static std::string discover_d8_jar(const std::string& build_tools_dir) {
+    // Prefer newest com.android.tools:r8 JAR from Gradle cache (supports newer Kotlin bytecode like 2.4+)
+    for (const auto& gh : gradle_home_candidates()) {
+        fs::path r8_dir = gh / "caches" / "modules-2" / "files-2.1" / "com.android.tools" / "r8";
+        if (!fs::is_directory(r8_dir)) continue;
+        std::vector<std::string> vers;
+        for (const auto& e : fs::directory_iterator(r8_dir)) {
+            if (e.is_directory()) vers.push_back(e.path().filename().string());
+        }
+        if (!vers.empty()) {
+            std::sort(vers.begin(), vers.end());
+            fs::path j = find_first_jar_in(r8_dir / vers.back());
+            if (!j.empty()) return j.string();
+        }
+    }
+    if (!build_tools_dir.empty()) {
+        fs::path d8_jar = fs::path(build_tools_dir) / "lib" / "d8.jar";
+        if (fs::is_regular_file(d8_jar)) return d8_jar.string();
+    }
+    return "";
+}
+
+static std::vector<std::string> discover_bta_jars(const std::string& bta_dir, const std::string& requested_ver) {
+    std::vector<std::string> jars;
+    if (!bta_dir.empty() && fs::is_directory(bta_dir)) {
+        for (const auto& e : fs::directory_iterator(bta_dir)) {
+            if (e.is_regular_file() && e.path().extension() == ".jar") {
+                jars.push_back(e.path().string());
+            }
+        }
+        return jars;
+    }
+
+    for (const auto& gh : gradle_home_candidates()) {
+        fs::path files21 = gh / "caches" / "modules-2" / "files-2.1";
+        fs::path korg = files21 / "org.jetbrains.kotlin";
+        fs::path api_dir = korg / "kotlin-build-tools-api";
+        if (!fs::is_directory(api_dir)) continue;
+
+        std::string ver = requested_ver;
+        if (ver.empty()) {
+            std::vector<std::string> vers;
+            for (const auto& e : fs::directory_iterator(api_dir)) {
+                if (e.is_directory()) vers.push_back(e.path().filename().string());
+            }
+            if (vers.empty()) continue;
+            std::sort(vers.begin(), vers.end());
+            ver = vers.back();
+        }
+
+        const std::vector<std::string> artifacts = {
+            "kotlin-build-tools-api",
+            "kotlin-build-tools-impl",
+            "kotlin-build-tools-cri-impl",
+            "kotlin-compiler-embeddable",
+            "kotlin-stdlib",
+            "kotlin-reflect",
+            "kotlin-daemon-embeddable",
+            "kotlin-script-runtime"
+        };
+        for (const auto& art : artifacts) {
+            fs::path j = find_first_jar_in(korg / art / ver);
+            if (!j.empty()) jars.push_back(j.string());
+        }
+        // Also pick latest kotlinx-coroutines-core-jvm and org.jetbrains:annotations if available
+        auto add_latest = [&](const fs::path& group_art_dir) {
+            if (!fs::is_directory(group_art_dir)) return;
+            std::vector<std::string> cvers;
+            for (const auto& e : fs::directory_iterator(group_art_dir)) {
+                if (e.is_directory()) cvers.push_back(e.path().filename().string());
+            }
+            if (!cvers.empty()) {
+                std::sort(cvers.begin(), cvers.end());
+                fs::path cj = find_first_jar_in(group_art_dir / cvers.back());
+                if (!cj.empty()) jars.push_back(cj.string());
+            }
+        };
+        add_latest(files21 / "org.jetbrains.kotlinx" / "kotlinx-coroutines-core-jvm");
+        add_latest(files21 / "org.jetbrains" / "annotations");
+        if (!jars.empty()) return jars;
+    }
+    return jars;
+}
+
+static std::vector<std::string> find_java_sources(const std::string& mod_dir, const std::string& build_dir, const std::string& variant) {
+    std::vector<std::string> roots = {
+        mod_dir + "/src/main/java",
+        mod_dir + "/src/" + variant + "/java",
+        build_dir + "/generated/source/buildConfig/" + variant,
+        build_dir + "/generated/aidl_source_output_dir/" + variant + "/out",
+        build_dir + "/generated/data_binding_base_class_source_out/" + variant + "/out"
+    };
+    std::vector<std::string> out;
+    for (const auto& r : roots) {
+        if (!fs::exists(r)) continue;
+        for (const auto& entry : fs::recursive_directory_iterator(r)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".java") {
+                out.push_back(entry.path().string());
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+struct RpcResult {
+    int code = -1;
+    long worker_ms = 0;
+    std::string header_line;
+};
+
+static RpcResult worker_rpc(int port, const std::string& cmd, const std::vector<std::string>& lines, bool quiet = false) {
+    RpcResult r;
+    sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCK) return r;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close_sock(fd);
+        return r;
+    }
+
+    std::ostringstream payload;
+    payload << cmd << "\n";
+    for (const auto& l : lines) payload << l << "\n";
+    payload << "END\n";
+    std::string data = payload.str();
+    size_t sent = 0;
+    while (sent < data.size()) {
+        int n = static_cast<int>(send(fd, data.data() + sent, static_cast<int>(data.size() - sent), 0));
+        if (n <= 0) break;
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string resp;
+    char buf[4096];
+    int n;
+    while ((n = static_cast<int>(recv(fd, buf, sizeof(buf), 0))) > 0) {
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    close_sock(fd);
+
+    if (resp.empty()) {
+        if (!quiet && cmd != "SHUTDOWN" && cmd != "PING") {
+            std::cerr << "[spinel] ERROR: SpinelWorker dropped the connection during " << cmd
+                      << " (likely OutOfMemoryError or JVM crash — try restarting with a larger --worker-xmx).\n";
+        }
+        r.code = -1;
+        return r;
+    }
+
+    std::istringstream iss(resp);
+    std::string line;
+    r.code = 1;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("CODE=", 0) == 0) {
+            r.header_line = line;
+            size_t sp = line.find(' ');
+            r.code = std::stoi(line.substr(5, sp == std::string::npos ? std::string::npos : sp - 5));
+            size_t msp = line.find("MS=");
+            if (msp != std::string::npos) {
+                size_t endp = line.find(' ', msp + 3);
+                r.worker_ms = std::stol(line.substr(msp + 3, endp == std::string::npos ? std::string::npos : endp - (msp + 3)));
+            }
+        } else if (line.rfind("LOG:", 0) == 0 && !quiet) {
+            std::cerr << "  " << line.substr(4) << "\n";
+        }
+    }
+    return r;
+}
+
+static bool ensure_worker_running(
+    int port,
+    bool allow_autostart,
+    const std::string& worker_xmx,
+    int idle_timeout_sec,
+    const std::string& bta_dir,
+    const std::string& kotlin_version,
+    const std::string& build_tools_dir
+) {
+    RpcResult ping = worker_rpc(port, "PING", {}, true);
+    if (ping.code == 0) return true;
+    if (!allow_autostart) {
+        std::cerr << "[spinel] SpinelWorker not reachable on 127.0.0.1:" << port
+                  << " (and --no-autostart was specified).\n";
+        return false;
+    }
+
+    fs::path exe_dir = get_exe_dir();
+    auto bta_jars = discover_bta_jars(bta_dir, kotlin_version);
+    if (bta_jars.empty()) {
+        std::cerr << "[spinel] Cannot auto-start SpinelWorker: Kotlin BTA JARs not found (pass --bta-dir or check GRADLE_USER_HOME).\n";
+        return false;
+    }
+
+    std::string d8_jar = discover_d8_jar(build_tools_dir);
+    fs::path worker_dir = spinel::ensure_worker_compiled(exe_dir, default_cache_root(), bta_jars, d8_jar, CP_SEP);
+    if (worker_dir.empty()) {
+        std::cerr << "[spinel] Cannot auto-start SpinelWorker: SpinelWorker.class / SpinelWorker.java not found.\n";
+        return false;
+    }
+
+    std::ostringstream cp;
+    cp << worker_dir.string();
+    for (const auto& j : bta_jars) cp << CP_SEP << j;
+    if (!d8_jar.empty()) cp << CP_SEP << d8_jar;
+    if (!build_tools_dir.empty()) {
+        fs::path apksig_jar = fs::path(build_tools_dir) / "lib" / "apksigner.jar";
+        if (fs::is_regular_file(apksig_jar)) cp << CP_SEP << apksig_jar.string();
+    }
+
+    std::vector<std::string> jargs = {
+        "-Xmx" + worker_xmx,
+        "-XX:+UseG1GC",
+        "-XX:+UseStringDeduplication",
+        "-XX:SoftRefLRUPolicyMSPerMB=0",
+        "-cp", cp.str(),
+        "SpinelWorker",
+        std::to_string(port),
+        std::to_string(idle_timeout_sec)
+    };
+    std::cout << "[spinel] Auto-starting SpinelWorker on port " << port
+              << " (-Xmx" << worker_xmx << ", idle=" << idle_timeout_sec << "s)...\n";
+    int rc = spinel::run_process("java", jargs, /*background=*/true);
+    if (rc != 0) {
+        std::cerr << "[spinel] Failed to spawn java SpinelWorker.\n";
+        return false;
+    }
+
+    for (int attempt = 0; attempt < 75; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        RpcResult p = worker_rpc(port, "PING", {}, true);
+        if (p.code == 0) {
+            std::cout << "[spinel] SpinelWorker ready (" << p.header_line << ")\n";
+            return true;
+        }
+    }
+    std::cerr << "[spinel] Timed out waiting for SpinelWorker on port " << port << ".\n";
+    return false;
+}
+
+struct Module {
+    std::string path, dir, build_dir, safe;
+    std::string application_id, ns, version_code, version_name, main_class, run_working_dir, manifest_file, cmake_path;
+    std::vector<std::string> deps, sources, common_sources, java_sources, classpath, runtime_classpath, run_jvm_args, pluginClasspath, args;
+    std::vector<std::string> test_sources, test_classpath, test_runtime_classpath, test_plugin_classpath, test_args;
+    std::vector<std::string> res_dirs, assets_dirs, aidl_dirs, build_config_fields;
+};
+
+static std::string infer_build_dir(const std::string& mod_dir, const std::string& explicit_bd, const std::vector<std::string>& args) {
+    if (!explicit_bd.empty()) return explicit_bd;
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == "-d") {
+            std::string d = args[i + 1];
+            std::string norm = spinel::normalize_path_cmp(d, false);
+            for (const char* marker : {"/tmp/kotlin-classes/", "/classes/kotlin/"}) {
+                size_t pos = norm.find(marker);
+                if (pos != std::string::npos) return d.substr(0, pos);
+            }
+        }
+    }
+    return mod_dir + "/build";
+}
+
+static std::string extract_ver_from_jar_name(const std::string& jar_path, const std::string& prefix) {
+    std::string fname = fs::path(jar_path).filename().string();
+    if (fname.rfind(prefix, 0) == 0 && fname.size() > prefix.size() + 4 &&
+        fname.compare(fname.size() - 4, 4, ".jar") == 0) {
+        return fname.substr(prefix.size(), fname.size() - prefix.size() - 4);
+    }
+    return "";
+}
+
+static std::string detect_kotlin_version_from_graph(const std::map<std::string, Module>& mods) {
+    const std::vector<std::string> prefixes = {
+        "kotlin-compose-compiler-plugin-embeddable-",
+        "kotlin-serialization-compiler-plugin-embeddable-",
+        "kotlin-stdlib-"
+    };
+    for (const auto& pref : prefixes) {
+        for (const auto& [_, m] : mods) {
+            for (const auto& j : m.pluginClasspath) {
+                std::string v = extract_ver_from_jar_name(j, pref);
+                if (!v.empty()) return v;
+            }
+            for (const auto& j : m.classpath) {
+                std::string v = extract_ver_from_jar_name(j, pref);
+                if (!v.empty()) return v;
+            }
+        }
+    }
+    return "";
+}
+
+static std::string discover_apk_res(const std::string& build_dir, const std::string& variant) {
+    fs::path root = fs::path(build_dir) / "intermediates" / "linked_resources_binary_format" / variant;
+    if (!fs::is_directory(root)) return "";
+    std::vector<fs::path> cands;
+    for (const auto& e : fs::recursive_directory_iterator(root)) {
+        if (e.is_regular_file() && e.path().extension() == ".ap_") cands.push_back(e.path());
+    }
+    if (cands.empty()) return "";
+    std::sort(cands.begin(), cands.end());
+    return cands.front().string();
+}
+
+static void discover_native_libs(const std::string& build_dir, const std::string& variant, std::string& abi, std::vector<std::string>& so_dirs) {
+    fs::path root = fs::path(build_dir) / "intermediates" / "merged_native_libs" / variant;
+    if (!fs::is_directory(root)) return;
+    std::map<std::string, std::string> abi_to_dir;
+    for (const auto& e : fs::recursive_directory_iterator(root)) {
+        if (e.is_regular_file() && e.path().extension() == ".so") {
+            fs::path p = e.path().parent_path();
+            abi_to_dir[p.filename().string()] = p.string();
+        }
+    }
+    if (abi_to_dir.empty()) return;
+    if (!abi.empty() && abi_to_dir.count(abi)) {
+        so_dirs.push_back(abi_to_dir[abi]);
+        return;
+    }
+    // Prefer arm64-v8a if available, otherwise pick first available ABI dynamically
+    if (abi_to_dir.count("arm64-v8a")) {
+        abi = "arm64-v8a";
+        so_dirs.push_back(abi_to_dir["arm64-v8a"]);
+    } else {
+        abi = abi_to_dir.begin()->first;
+        so_dirs.push_back(abi_to_dir.begin()->second);
+    }
+}
+
+static void discover_assets_dirs(const std::string& mod_dir, const std::string& build_dir, const std::string& variant, std::vector<std::string>& assets_dirs) {
+    fs::path merged = fs::path(build_dir) / "intermediates" / "assets" / variant;
+    if (fs::is_directory(merged)) {
+        for (const auto& e : fs::directory_iterator(merged)) {
+            if (e.is_directory()) {
+                assets_dirs.push_back(e.path().string());
+                return;
+            }
+        }
+    }
+    fs::path src_assets = fs::path(mod_dir) / "src" / "main" / "assets";
+    if (fs::is_directory(src_assets)) assets_dirs.push_back(src_assets.string());
+}
+
+static std::string file_stat_sig(const fs::path& p) {
+    std::error_code ec;
+    auto sz = fs::file_size(p, ec);
+    if (ec) return "MISSING";
+    auto mt = fs::last_write_time(p, ec).time_since_epoch().count();
+    return std::to_string(sz) + ":" + std::to_string(mt);
+}
+
+static void collect_transitive_deps(
+    const std::string& mod,
+    const std::map<std::string, Module>& mods,
+    std::set<std::string>& out
+) {
+    if (!out.insert(mod).second) return;
+    auto it = mods.find(mod);
+    if (it == mods.end()) return;
+    for (const auto& d : it->second.deps) {
+        if (mods.count(d)) collect_transitive_deps(d, mods, out);
+    }
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+    auto t_total0 = std::chrono::steady_clock::now();
+    HostProfile host = detect_host();
+
+    int port = 19421;
+    int idle_timeout_sec = 1800;
+    bool shutdown_only = false;
+    bool status_only = false;
+    bool no_autostart = false;
+    bool predex_deps = false;
+    bool no_predex_deps = false;
+    bool no_sign = false;
+    bool include_deps = false;
+    bool do_install = false;
+    bool do_launch = false;
+    bool auto_apk = false;
+    bool compress_dex = false;
+    bool force_repackage = false;
+    bool use_aapt2 = false;
+    bool use_ndk = false;
+    bool clean_only = false;
+    bool clean_all = false;
+    bool extract_only = false;
+    bool watch_mode = false;
+    bool run_tests = false;
+    bool run_check = false;
+    bool run_r8 = false;
+    bool run_package = false;
+    bool strip_natives = false;
+    bool list_tasks = false;
+    bool no_autoextract = false;
+    bool show_help = false;
+
+    std::string graph_path, out_str, variant = "debug", only_module, test_filter;
+    std::string custom_task_name, r8_mode = "DEX", r8_out, jlink_modules, dist_zip;
+    std::vector<std::string> pg_confs, check_prefixes;
+    std::string dex_module, android_jar, compile_sdk, min_sdk = "26", jvm_target = "17", abi;
+    std::string apk_res, build_tools, keystore, ks_pass = "pass:android", key_pass = "pass:android";
+    std::string out_apk, extra_dex_dir, cache_dir_str, bta_dir, kotlin_version;
+    std::string worker_xmx; // empty = auto-tuned from host RAM
+    std::vector<std::string> so_dirs, assets_dirs, extra_gradle_props;
+
+    int arg_start = 1;
+    if (argc >= 2 && argv[1][0] != '-') {
+        std::string sub = argv[1];
+        arg_start = 2;
+        if (sub == "status") { status_only = true; }
+        else if (sub == "stop" || sub == "shutdown") { shutdown_only = true; }
+        else if (sub == "clean") { clean_only = true; }
+        else if (sub == "extract") { extract_only = true; }
+        else if (sub == "tasks") { list_tasks = true; }
+        else if (sub == "help") { show_help = true; }
+        else if (sub == "build") {
+            include_deps = true;
+            if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
+        } else if (sub == "watch") {
+            watch_mode = true;
+            include_deps = true;
+            if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
+        } else if (sub == "test") {
+            run_tests = true;
+            if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
+        } else if (sub == "check") {
+            run_check = true;
+            if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
+        } else if (sub == "r8") {
+            run_r8 = true;
+            if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
+        } else if (sub == "package") {
+            run_package = true;
+            if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
+        } else if (sub == "apk") {
+            auto_apk = true;
+            std::string m = ":app";
+            if (argc >= 3 && argv[2][0] != '-') { m = argv[2]; arg_start = 3; }
+            only_module = m;
+            dex_module = m;
+        } else if (sub == "run") {
+            do_install = true;
+            do_launch = true;
+            include_deps = true;
+            std::string m = ":app";
+            if (argc >= 3 && argv[2][0] != '-') { m = argv[2]; arg_start = 3; }
+            only_module = m;
+            // auto_apk / dex_module enabled below if module is Android (not a JVM mainClass desktop app)
+        } else {
+            // Treat unknown positional subcommand as a custom task name from spinel.tasks.json
+            custom_task_name = sub;
+        }
+    }
+
+    for (int i = arg_start; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
+        if (a == "--help" || a == "-h") show_help = true;
+        else if (a == "--port") port = std::stoi(next());
+        else if (a == "--shutdown") shutdown_only = true;
+        else if (a == "--status") status_only = true;
+        else if (a == "--all") clean_all = true;
+        else if (a == "--no-autostart") no_autostart = true;
+        else if (a == "--no-autoextract") no_autoextract = true;
+        else if (a == "--predex-deps") predex_deps = true;
+        else if (a == "--no-predex-deps") no_predex_deps = true;
+        else if (a == "--no-sign") no_sign = true;
+        else if (a == "--compress-dex") compress_dex = true;
+        else if (a == "--force") force_repackage = true;
+        else if (a == "--aapt2") use_aapt2 = true;
+        else if (a == "--ndk") use_ndk = true;
+        else if (a == "--deps") include_deps = true;
+        else if (a == "--install") do_install = true;
+        else if (a == "--launch") do_launch = true;
+        else if (a.rfind("-P", 0) == 0) extra_gradle_props.push_back(a);
+        else if (a == "--graph") graph_path = next();
+        else if (a == "--out") out_str = next();
+        else if (a == "--variant") variant = next();
+        else if (a == "--module") only_module = next();
+        else if (a == "--filter") test_filter = next();
+        else if (a == "--prefix") check_prefixes.push_back(next());
+        else if (a == "--r8-mode") r8_mode = next();
+        else if (a == "--r8-out") r8_out = next();
+        else if (a == "--pg-conf") pg_confs.push_back(next());
+        else if (a == "--strip-natives") strip_natives = true;
+        else if (a == "--jlink-modules") jlink_modules = next();
+        else if (a == "--zip") dist_zip = next();
+        else if (a == "--dex") dex_module = next();
+        else if (a == "--apk") {
+            std::string m = next();
+            only_module = m;
+            dex_module = m;
+            auto_apk = true;
+        }
+        else if (a == "--android-jar") android_jar = next();
+        else if (a == "--compile-sdk") compile_sdk = next();
+        else if (a == "--min-sdk") min_sdk = next();
+        else if (a == "--jvm-target") jvm_target = next();
+        else if (a == "--abi") abi = next();
+        else if (a == "--apk-res") apk_res = next();
+        else if (a == "--build-tools") build_tools = next();
+        else if (a == "--keystore") keystore = next();
+        else if (a == "--ks-pass") ks_pass = next();
+        else if (a == "--key-pass") key_pass = next();
+        else if (a == "--out-apk") out_apk = next();
+        else if (a == "--so-dir") so_dirs.push_back(next());
+        else if (a == "--assets-dir") assets_dirs.push_back(next());
+        else if (a == "--dex-dir") extra_dex_dir = next();
+        else if (a == "--cache-dir") cache_dir_str = next();
+        else if (a == "--bta-dir") bta_dir = next();
+        else if (a == "--kotlin-version") kotlin_version = next();
+        else if (a == "--worker-xmx") worker_xmx = next();
+        else if (a == "--idle-timeout") idle_timeout_sec = std::stoi(next());
+        else if (a == "--backend-threads") host.backend_threads = std::stoi(next());
+    }
+
+    if (show_help) {
+        std::cout << "spinel - Fast, zero-setup local build tool for Android/Kotlin/KMP\n\n"
+                  << "Subcommands (run inside any Gradle project directory):\n"
+                  << "  spinel build [module]     Compile module (+ deps), auto-extracting graph if needed\n"
+                  << "  spinel test [module]      Compile & run unit tests (testDebugUnitTest, JUnit 4/5)\n"
+                  << "  spinel check [module]     Fast in-process bytecode linkage scan (--prefix android/)\n"
+                  << "  spinel r8 [module]        In-process R8 shrinking (--r8-mode DEX|CLASSFILE --pg-conf ...)\n"
+                  << "  spinel package [module]   Package desktop dist (lib/ + strip sqlite + jlink + launch + zip)\n"
+                  << "  spinel watch [module]     Watch sources and incrementally recompile on save\n"
+                  << "  spinel apk [:app]         Build signed debug APK (8-bucket DEX + auto-discovered inputs)\n"
+                  << "  spinel run [:app|:desk]   Build & launch Android APK (adb) or JVM desktop app (mainClass)\n"
+                  << "  spinel tasks              List custom build tasks from spinel.tasks.json\n"
+                  << "  spinel <task-name>        Run a custom build task from spinel.tasks.json\n"
+                  << "  spinel clean [--all]      Clean .spinel/out (--all also clears graph & dex-cache)\n"
+                  << "  spinel extract [-P...]    Re-extract .spinel/build-graph.json from Gradle\n"
+                  << "  spinel status             Show persistent SpinelWorker status\n"
+                  << "  spinel stop               Gracefully shut down SpinelWorker\n\n"
+                  << "Options:\n"
+                  << "  --graph <file> --out <dir>    Explicit graph/out paths (auto-detected from project root if omitted)\n"
+                  << "  --compress-dex                Deflate classes*.dex (~35% smaller APK vs STORED)\n"
+                  << "  --aapt2 / --ndk               Force incremental AAPT2 resource / NDK CMake compilation\n"
+                  << "  --no-sign / --force           Skip signing / force repackaging even when up-to-date\n"
+                  << "  --port <19421> --worker-xmx <size> --idle-timeout <1800> --backend-threads <1>\n";
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 0;
+    }
+
+    if (status_only) {
+        RpcResult r = worker_rpc(port, "PING", {}, true);
+        if (r.code == 0) {
+            std::cout << "[spinel] worker RUNNING on 127.0.0.1:" << port << " (" << r.header_line << ")\n";
+        } else {
+            std::cout << "[spinel] worker NOT running on 127.0.0.1:" << port << "\n";
+        }
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return (r.code == 0) ? 0 : 1;
+    }
+
+    if (shutdown_only) {
+        RpcResult r = worker_rpc(port, "SHUTDOWN", {}, true);
+        std::cout << "[spinel] worker shutdown (rc=" << r.code << ")\n";
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 0;
+    }
+
+    fs::path proj_root = spinel::find_project_root();
+
+    // Custom tasks (`spinel tasks` / `spinel <custom-task>` from spinel.tasks.json or .spinel/tasks.json)
+    if (list_tasks || !custom_task_name.empty()) {
+        fs::path task_root = !proj_root.empty() ? proj_root : fs::current_path();
+        auto reg = spinel::load_tasks_registry(task_root);
+        if (list_tasks) {
+            if (reg.tasks.empty()) {
+                std::cout << "[spinel] No custom tasks found (create spinel.tasks.json or .spinel/tasks.json).\n";
+            } else {
+                std::cout << "[spinel] Custom tasks in " << reg.source_file.string() << ":\n";
+                for (const auto& [name, t] : reg.tasks) {
+                    std::cout << "  " << name;
+                    if (!t.description.empty()) std::cout << "  - " << t.description;
+                    std::cout << "\n";
+                }
+            }
+#ifdef _WIN32
+            WSACleanup();
+#endif
+            return 0;
+        }
+        fs::path task_out = !out_str.empty() ? fs::absolute(out_str) : (task_root / ".spinel" / "out");
+        std::set<std::string> done, visiting;
+        int trc = spinel::run_custom_task(reg, custom_task_name, task_root, task_out, argv[0], done, visiting, force_repackage);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return trc;
+    }
+
+    if (clean_only) {
+        std::error_code ec;
+        fs::path target_out = !out_str.empty() ? fs::absolute(out_str)
+                            : (!proj_root.empty() ? (proj_root / ".spinel" / "out") : fs::path());
+        if (!target_out.empty() && fs::exists(target_out)) {
+            fs::remove_all(target_out, ec);
+            std::cout << "[spinel] Cleaned " << target_out.string() << "\n";
+        }
+        if (clean_all) {
+            if (!proj_root.empty() && fs::exists(proj_root / ".spinel")) {
+                fs::remove_all(proj_root / ".spinel", ec);
+                std::cout << "[spinel] Cleaned " << (proj_root / ".spinel").string() << "\n";
+            }
+            fs::path cache = cache_dir_str.empty() ? default_cache_root() : fs::absolute(cache_dir_str);
+            if (fs::exists(cache)) {
+                fs::remove_all(cache, ec);
+                std::cout << "[spinel] Cleaned cache " << cache.string() << "\n";
+            }
+        }
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 0;
+    }
+
+    if (extract_only) {
+        if (proj_root.empty()) {
+            std::cerr << "[spinel] ERROR: no Gradle project (settings.gradle[.kts]) found in current directory or parents.\n";
+            return 2;
+        }
+        fs::path g_out = graph_path.empty() ? (proj_root / ".spinel" / "build-graph.json") : fs::absolute(graph_path);
+        int rc = spinel::auto_extract_graph(proj_root, get_exe_dir(), g_out, extra_gradle_props);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return rc;
+    }
+
+    // Auto-fill --graph and --out from detected project root if omitted
+    if (graph_path.empty() && !proj_root.empty()) {
+        graph_path = (proj_root / ".spinel" / "build-graph.json").string();
+    }
+    if (out_str.empty() && !proj_root.empty()) {
+        out_str = (proj_root / ".spinel" / "out").string();
+    }
+
+    if (graph_path.empty() || out_str.empty()) {
+        std::cerr << "[spinel] Not inside a Gradle project and --graph / --out not provided. Run 'spinel help' for usage.\n";
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return 2;
+    }
+
+    // Auto-extract build-graph.json if missing!
+    if (!fs::is_regular_file(graph_path) && !no_autoextract && !proj_root.empty()) {
+        int erc = spinel::auto_extract_graph(proj_root, get_exe_dir(), fs::path(graph_path), extra_gradle_props);
+        if (erc != 0) return erc;
+    }
+
+    // Smart SDK & host-RAM defaults
+    if (worker_xmx.empty()) {
+        if (host.total_ram_mb <= 8192) worker_xmx = "1536m";
+        else if (host.total_ram_mb <= 14336) worker_xmx = "2g";
+        else worker_xmx = "4g";
+    }
+    std::string sdk_dir = detect_android_sdk();
+    if (build_tools.empty()) build_tools = detect_build_tools(sdk_dir);
+    if (android_jar.empty()) android_jar = detect_android_jar(sdk_dir, compile_sdk);
+    if (keystore.empty() && !no_sign) keystore = detect_debug_keystore();
+
+    fs::path out_dir = fs::absolute(out_str);
+    fs::create_directories(out_dir);
+    fs::path dex_cache_dir = cache_dir_str.empty() ? default_cache_dir() : fs::absolute(cache_dir_str);
+
+    std::cout << "[spinel] host: " << host.cores << " cores, " << host.total_ram_mb
+              << " MB RAM -> -Xbackend-threads=" << host.backend_threads << "\n";
+
+    std::ifstream gf(graph_path);
+    if (!gf) {
+        std::cerr << "[spinel] ERROR: cannot open graph file: " << graph_path << "\n";
+        return 2;
+    }
+    std::ostringstream gss;
+    gss << gf.rdbuf();
+    std::string gstr = gss.str();
+    spinel::JsonParser jp{gstr};
+    spinel::JsonVal root = jp.parse();
+    if (!jp.ok || root.type != spinel::JsonVal::OBJ) {
+        std::cerr << "[spinel] ERROR: malformed JSON in " << graph_path
+                  << " at byte " << jp.error_pos << ": " << jp.error << "\n";
+        return 2;
+    }
+
+    // Check graphDeps staleness (stat-first fast hashing)
+    auto graph_deps = spinel::to_str_vec_opt(root, "graphDeps");
+    if (!graph_deps.empty()) {
+        fs::path gmanifest = out_dir / "graph.manifest";
+        auto prev_g = fs::exists(gmanifest) ? spinel::load_manifest(gmanifest) : std::map<std::string, std::string>{};
+        std::map<std::string, std::string> curr_g;
+        curr_g["__GRAPH_FILE__"] = spinel::fast_hash_file(graph_path, prev_g["__GRAPH_FILE__"]);
+        for (const auto& gd : graph_deps) {
+            auto it = prev_g.find(gd);
+            curr_g[gd] = spinel::fast_hash_file(gd, it == prev_g.end() ? "" : it->second);
+        }
+        if (!prev_g.empty() && spinel::entry_content_hash(prev_g["__GRAPH_FILE__"]) == spinel::entry_content_hash(curr_g["__GRAPH_FILE__"])) {
+            std::vector<std::string> stale;
+            for (const auto& [k, v] : curr_g) {
+                if (k == "__GRAPH_FILE__") continue;
+                auto it = prev_g.find(k);
+                if (it != prev_g.end() && spinel::entry_content_hash(it->second) != spinel::entry_content_hash(v)) stale.push_back(k);
+            }
+            if (!stale.empty()) {
+                if (!no_autoextract && !proj_root.empty()) {
+                    std::cout << "[spinel] " << stale.size()
+                              << " Gradle build file(s) changed (e.g., " << stale.front()
+                              << ") -> auto-re-extracting build-graph.json...\n";
+                    if (spinel::auto_extract_graph(proj_root, get_exe_dir(), fs::path(graph_path), extra_gradle_props) == 0) {
+                        std::ifstream gf2(graph_path);
+                        std::ostringstream gss2;
+                        gss2 << gf2.rdbuf();
+                        gstr = gss2.str();
+                        spinel::JsonParser jp2{gstr};
+                        spinel::JsonVal root2 = jp2.parse();
+                        if (jp2.ok && root2.type == spinel::JsonVal::OBJ) {
+                            root = std::move(root2);
+                            curr_g["__GRAPH_FILE__"] = spinel::fast_hash_file(graph_path);
+                        }
+                    }
+                } else {
+                    std::cerr << "[spinel] WARNING: " << stale.size()
+                              << " Gradle build file(s) changed since build-graph.json was extracted (e.g., "
+                              << stale.front() << "). Run 'spinel extract' if dependencies changed.\n";
+                }
+            }
+        }
+        spinel::save_manifest(gmanifest, curr_g);
+    }
+
+    std::map<std::string, Module> mods;
+    std::map<std::string, std::string> dir_to_mod;
+    std::map<std::string, std::vector<std::string>> deps_map;
+    const spinel::JsonVal* mods_arr = root.get("modules");
+    if (!mods_arr || mods_arr->type != spinel::JsonVal::ARR) {
+        std::cerr << "[spinel] ERROR: build-graph.json missing 'modules' array.\n";
+        return 2;
+    }
+    for (const auto& mv : mods_arr->arr) {
+        Module m;
+        m.path = mv.get_str("path");
+        m.dir = mv.get_str("dir");
+        m.safe = spinel::safe_mod_name(m.path);
+        m.application_id = mv.get_str("applicationId");
+        m.ns = mv.get_str("namespace");
+        m.version_code = mv.get_str("versionCode");
+        m.version_name = mv.get_str("versionName");
+        m.main_class = mv.get_str("mainClass");
+        m.run_working_dir = mv.get_str("runWorkingDir");
+        m.run_jvm_args = spinel::to_str_vec_opt(mv, "runJvmArgs");
+        m.runtime_classpath = spinel::to_str_vec_opt(mv, "runtimeClasspath");
+        m.build_config_fields = spinel::to_str_vec_opt(mv, "buildConfigFields");
+        m.manifest_file = mv.get_str("manifestFile");
+        m.cmake_path = mv.get_str("cmakePath");
+        m.res_dirs = spinel::to_str_vec_opt(mv, "resDirs");
+        m.assets_dirs = spinel::to_str_vec_opt(mv, "assetsDirs");
+        m.aidl_dirs = spinel::to_str_vec_opt(mv, "aidlDirs");
+        m.deps = spinel::to_str_vec_opt(mv, "deps");
+        m.sources = spinel::to_str_vec_opt(mv, "sources");
+        m.common_sources = spinel::to_str_vec_opt(mv, "commonSources");
+        m.classpath = spinel::to_str_vec_opt(mv, "classpath");
+        m.pluginClasspath = spinel::to_str_vec_opt(mv, "pluginClasspath");
+        m.args = spinel::to_str_vec_opt(mv, "args");
+        m.test_sources = spinel::to_str_vec_opt(mv, "testSources");
+        m.test_classpath = spinel::to_str_vec_opt(mv, "testClasspath");
+        m.test_runtime_classpath = spinel::to_str_vec_opt(mv, "testRuntimeClasspath");
+        m.test_plugin_classpath = spinel::to_str_vec_opt(mv, "testPluginClasspath");
+        m.test_args = spinel::to_str_vec_opt(mv, "testArgs");
+        m.build_dir = infer_build_dir(m.dir, mv.get_str("buildDir"), m.args);
+        m.java_sources = find_java_sources(m.dir, m.build_dir, variant);
+        for (const auto& s : m.sources) {
+            if (spinel::ends_with_ci(s, ".java")) m.java_sources.push_back(s);
+        }
+        std::sort(m.java_sources.begin(), m.java_sources.end());
+        m.java_sources.erase(std::unique(m.java_sources.begin(), m.java_sources.end()), m.java_sources.end());
+        mods[m.path] = m;
+        dir_to_mod[m.dir] = m.path;
+        deps_map[m.path] = m.deps;
+    }
+
+    if (kotlin_version.empty()) {
+        kotlin_version = detect_kotlin_version_from_graph(mods);
+        if (!kotlin_version.empty()) {
+            std::cout << "[spinel] auto-detected Kotlin " << kotlin_version << " from graph\n";
+        }
+    }
+
+    auto topo = spinel::topo_sort(deps_map);
+    if (topo.has_cycle) {
+        std::cerr << "[spinel] ERROR: circular dependency detected among modules:";
+        for (const auto& n : topo.cyclic_nodes) std::cerr << " " << n;
+        std::cerr << "\n";
+        return 1;
+    }
+
+    std::set<std::string> target_mods;
+    if (!only_module.empty()) {
+        if (!mods.count(only_module)) {
+            std::cerr << "[spinel] ERROR: module '" << only_module << "' not found in " << graph_path << "\n";
+            return 2;
+        }
+        if (include_deps) {
+            collect_transitive_deps(only_module, mods, target_mods);
+        } else {
+            target_mods.insert(only_module);
+        }
+    }
+
+    // For `spinel run <mod>`, decide dynamically whether it's a JVM desktop app or Android APK
+    bool run_jvm_desktop = false;
+    if (do_launch && !only_module.empty() && mods.count(only_module)) {
+        const Module& rm = mods.at(only_module);
+        if (!rm.main_class.empty() && rm.application_id.empty()) {
+            run_jvm_desktop = true;
+            do_install = false;
+        } else {
+            auto_apk = true;
+            dex_module = only_module;
+        }
+    }
+
+    int compiled_cnt = 0, skipped_cnt = 0;
+    bool worker_checked = false;
+    auto require_worker = [&]() -> bool {
+        if (worker_checked) return true;
+        worker_checked = ensure_worker_running(port, !no_autostart, worker_xmx, idle_timeout_sec, bta_dir, kotlin_version, build_tools);
+        return worker_checked;
+    };
+
+    std::map<std::string, std::vector<std::string>> mod_final_cp;
+    std::map<std::string, std::vector<std::string>> mod_sibling_deps;
+
+    for (const auto& mp : topo.order) {
+        if (!target_mods.empty() && !target_mods.count(mp)) continue;
+        const Module& m = mods.at(mp);
+        if (m.sources.empty() && m.java_sources.empty()) continue;
+
+        fs::path mod_out = out_dir / m.safe;
+        fs::path classes_dir = mod_out / "classes";
+        fs::path ic_dir = mod_out / "ic";
+        fs::path manifest_path = mod_out / "files.manifest";
+        fs::create_directories(mod_out);
+
+        // Targeted codegen sync (0 ms unless .sq or moko-resources changed)
+        spinel::sync_targeted_codegen(proj_root, m.path, m.dir, variant, mod_out);
+
+        std::vector<std::string> final_cp;
+        std::set<std::string> seen_cp;
+        std::set<std::string> sibling_compiled;
+        for (const auto& entry : m.classpath) {
+            std::string mapped = entry;
+            for (const auto& [d_dir, d_path] : dir_to_mod) {
+                if (d_path != m.path && spinel::path_starts_with_dir(entry, d_dir)) {
+                    const Module& dm = mods.at(d_path);
+                    fs::path dep_classes = out_dir / dm.safe / "classes";
+                    if (!dm.sources.empty() && fs::exists(dep_classes) &&
+                        (entry.find("compile_library_classes_jar") != std::string::npos ||
+                         entry.find("kotlin-classes") != std::string::npos ||
+                         entry.find("classes") != std::string::npos)) {
+                        mapped = dep_classes.string();
+                        sibling_compiled.insert(d_path);
+                    }
+                    break;
+                }
+            }
+            // Unpack .aar classpath entries on demand via UNPACK_AAR into shared aar-cache
+            if (spinel::ends_with_ci(mapped, ".aar") && fs::is_regular_file(mapped)) {
+                fs::path aar_cache = default_cache_root() / "aar-cache";
+                fs::create_directories(aar_cache);
+                std::string akey = spinel::hash_str_hex(mapped + "|" + file_stat_sig(mapped));
+                fs::path unpacked = aar_cache / (akey + ".jar");
+                if (!fs::is_regular_file(unpacked) && require_worker()) {
+                    worker_rpc(port, "UNPACK_AAR", {"AAR=" + mapped, "OUT=" + unpacked.string()}, true);
+                }
+                if (fs::is_regular_file(unpacked)) mapped = unpacked.string();
+            }
+            if (seen_cp.insert(mapped).second && fs::exists(mapped)) final_cp.push_back(mapped);
+        }
+        // Append spinel-compiled outputs for any declared module deps not already present in m.classpath
+        // (preserves Gradle's exact classpath precedence while supporting fresh worktrees).
+        for (const auto& d_path : m.deps) {
+            auto dit = mods.find(d_path);
+            if (dit == mods.end()) continue;
+            fs::path dep_classes = out_dir / dit->second.safe / "classes";
+            if (fs::is_directory(dep_classes)) {
+                std::string dep_str = dep_classes.string();
+                if (seen_cp.insert(dep_str).second) final_cp.push_back(dep_str);
+                sibling_compiled.insert(d_path);
+            }
+        }
+        mod_final_cp[mp] = final_cp;
+        mod_sibling_deps[mp] = std::vector<std::string>(sibling_compiled.begin(), sibling_compiled.end());
+
+        // Built-in BuildConfig.java & AIDL fallback when Gradle generated sources don't exist yet (clean clones!)
+        std::vector<std::string> eff_java_sources = m.java_sources;
+        bool has_build_config = false;
+        for (const auto& j : eff_java_sources) {
+            if (fs::path(j).filename() == "BuildConfig.java") { has_build_config = true; break; }
+        }
+        if (!has_build_config && !m.ns.empty() && (!m.application_id.empty() || !m.build_config_fields.empty())) {
+            std::string bc = spinel::generate_build_config(m.ns, m.application_id, variant, m.version_code, m.version_name, m.build_config_fields, mod_out);
+            if (!bc.empty()) eff_java_sources.push_back(bc);
+        }
+        if (!m.aidl_dirs.empty()) {
+            bool has_gradle_aidl = fs::is_directory(m.build_dir + "/generated/aidl_source_output_dir/" + variant + "/out");
+            if (!has_gradle_aidl) {
+                auto aidl_gen = spinel::run_incremental_aidl(build_tools, android_jar, m.aidl_dirs, mod_out);
+                eff_java_sources.insert(eff_java_sources.end(), aidl_gen.begin(), aidl_gen.end());
+            }
+        }
+
+        bool has_prev = fs::exists(manifest_path) && fs::exists(classes_dir) && fs::exists(ic_dir);
+        std::map<std::string, std::string> prev_manifest = has_prev ? spinel::load_manifest(manifest_path) : std::map<std::string, std::string>{};
+
+        std::map<std::string, std::string> curr_manifest;
+        curr_manifest["__CONFIG__"] = spinel::hash_vec_hex(final_cp) + ":" + spinel::hash_vec_hex(m.args);
+        std::vector<std::string> all_srcs = m.sources;
+        all_srcs.insert(all_srcs.end(), eff_java_sources.begin(), eff_java_sources.end());
+        std::sort(all_srcs.begin(), all_srcs.end());
+        all_srcs.erase(std::unique(all_srcs.begin(), all_srcs.end()), all_srcs.end());
+        for (const auto& s : all_srcs) {
+            auto it = prev_manifest.find(s);
+            curr_manifest[s] = spinel::fast_hash_file(s, it == prev_manifest.end() ? "" : it->second);
+        }
+
+        std::vector<std::string> modified, removed;
+        bool config_changed = !has_prev || (prev_manifest["__CONFIG__"] != curr_manifest["__CONFIG__"]);
+        if (!config_changed) {
+            for (const auto& [k, v] : curr_manifest) {
+                if (k == "__CONFIG__") continue;
+                auto it = prev_manifest.find(k);
+                if (it == prev_manifest.end() || spinel::entry_content_hash(it->second) != spinel::entry_content_hash(v)) {
+                    modified.push_back(k);
+                }
+            }
+            for (const auto& [k, v] : prev_manifest) {
+                if (k == "__CONFIG__") continue;
+                if (!curr_manifest.count(k)) removed.push_back(k);
+            }
+            if (modified.empty() && removed.empty()) { skipped_cnt++; continue; }
+        }
+
+        if (!require_worker()) return 1;
+
+        bool has_kt_sources = false;
+        for (const auto& s : all_srcs) {
+            if (spinel::ends_with_ci(s, ".kt")) { has_kt_sources = true; break; }
+        }
+
+        std::ostringstream cp_joined;
+        for (size_t i = 0; i < final_cp.size(); ++i) {
+            if (i) cp_joined << CP_SEP;
+            cp_joined << final_cp[i];
+        }
+
+        long kt_ms = 0;
+        if (has_kt_sources) {
+            std::vector<std::string> req;
+            req.push_back("DEST=" + classes_dir.string());
+            req.push_back("IC_DIR=" + ic_dir.string());
+            req.push_back(std::string("MODE=") + (config_changed ? "CLEAN" : "INC"));
+            for (const auto& s : all_srcs) req.push_back("SRC=" + s);
+            for (const auto& s : modified) req.push_back("MOD=" + s);
+            for (const auto& s : removed) req.push_back("REM=" + s);
+
+            bool has_xplugin = false, is_kmp = false;
+            std::string kmp_platform_frag = "main";
+            for (size_t i = 0; i < m.args.size(); ++i) {
+                if (m.args[i] == "-d" && i + 1 < m.args.size()) { i++; continue; }
+                if (m.args[i] == "-no-jdk") continue;
+                if (m.args[i].rfind("-Xplugin=", 0) == 0) has_xplugin = true;
+                if (m.args[i].rfind("-Xfragments=", 0) == 0) {
+                    is_kmp = true;
+                    std::string frags = m.args[i].substr(12);
+                    size_t comma = frags.find(',');
+                    kmp_platform_frag = (comma == std::string::npos) ? frags : frags.substr(0, comma);
+                }
+                req.push_back("ARG=" + m.args[i]);
+            }
+            req.push_back("ARG=-classpath");
+            req.push_back("ARG=" + cp_joined.str());
+            req.push_back("ARG=-Xuse-fast-jar-file-system");
+            req.push_back("ARG=-Xbackend-threads=" + std::to_string(host.backend_threads));
+            if (!has_xplugin && !m.pluginClasspath.empty()) {
+                std::set<std::string> sp;
+                std::ostringstream ps;
+                bool first = true;
+                for (const auto& pj : m.pluginClasspath) {
+                    if (sp.insert(pj).second) { if (!first) ps << ","; ps << pj; first = false; }
+                }
+                req.push_back("ARG=-Xplugin=" + ps.str());
+            }
+            if (is_kmp) {
+                std::set<std::string> common_norm;
+                for (const auto& cs : m.common_sources) common_norm.insert(spinel::normalize_path_cmp(cs));
+                std::ostringstream fs_arg;
+                bool first = true;
+                std::string mod_common = m.dir + "/src/commonMain";
+                for (const auto& s : m.sources) {
+                    if (!first) fs_arg << ",";
+                    first = false;
+                    bool is_common = !common_norm.empty()
+                        ? (common_norm.count(spinel::normalize_path_cmp(s)) > 0)
+                        : (spinel::path_starts_with_dir(s, m.dir) &&
+                           (s.find("/commonMain/") != std::string::npos || s.find("\\commonMain\\") != std::string::npos));
+                    if (is_common)
+                        fs_arg << "commonMain:" << s;
+                    else
+                        fs_arg << kmp_platform_frag << ":" << s;
+                }
+                req.push_back("ARG=-Xfragment-sources=" + fs_arg.str());
+            }
+
+            RpcResult bta = worker_rpc(port, "BTA_COMPILE", req);
+            kt_ms = bta.worker_ms;
+            if (bta.code != 0) {
+                std::cerr << "[spinel] FAILED " << m.path << " (exit=" << bta.code << ", " << kt_ms << " ms)\n";
+                return bta.code;
+            }
+        } else {
+            fs::create_directories(classes_dir);
+            fs::create_directories(ic_dir);
+        }
+
+        long jms = 0;
+        if (!eff_java_sources.empty()) {
+            std::vector<std::string> jreq = {
+                classes_dir.string(),
+                classes_dir.string() + CP_SEP + cp_joined.str(),
+                jvm_target
+            };
+            for (const auto& j : eff_java_sources) jreq.push_back(j);
+            RpcResult jr = worker_rpc(port, "JAVAC", jreq);
+            jms = jr.worker_ms;
+            if (jr.code != 0) {
+                std::cerr << "[spinel] FAILED javac " << m.path << " (exit=" << jr.code << ", " << jms << " ms)\n";
+                return jr.code;
+            }
+        }
+
+        spinel::save_manifest(manifest_path, curr_manifest);
+        compiled_cnt++;
+        std::cout << "  [OK] " << m.path << " (" << (config_changed ? "CLEAN" : ("INC " + std::to_string(modified.size()) + " mod"))
+                  << ") in " << (kt_ms + jms) << " ms\n";
+    }
+
+    auto compile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t_total0).count();
+    std::cout << "[spinel] COMPILE: " << compiled_cnt << " compiled, " << skipped_cnt
+              << " up-to-date in " << compile_ms << " ms\n";
+
+    // Phase 2: Two-tier incremental D8 (per-class app-dex + cached deps-dex) + dynamic APK packaging
+    if (!dex_module.empty() && mods.count(dex_module)) {
+        const Module& am = mods.at(dex_module);
+        std::vector<fs::path> apk_dex_dirs;
+
+        if (!extra_dex_dir.empty()) {
+            apk_dex_dirs.push_back(fs::path(extra_dex_dir));
+        } else {
+            fs::path app_classes = out_dir / am.safe / "classes";
+            fs::path per_class_dir = out_dir / am.safe / "dex-per-class";
+            fs::path app_dex_dir = out_dir / am.safe / "app-dex";
+            fs::path deps_dex_dir = out_dir / am.safe / "deps-dex";
+            fs::path cls_manifest_path = out_dir / am.safe / "classes.manifest";
+            fs::path deps_dex_manifest = out_dir / am.safe / "deps-dex.manifest";
+            fs::create_directories(per_class_dir);
+            fs::create_directories(app_dex_dir);
+
+            // 1. Diff .class files in app_classes and map each to one of 8 stable DEX buckets
+            static constexpr int NUM_BUCKETS = 8;
+            auto bucket_for = [](const std::string& rel) -> int {
+                uint64_t h = spinel::fnv_bytes(14695981039346656037ULL, rel.data(), rel.size());
+                return static_cast<int>(h % NUM_BUCKETS);
+            };
+
+            std::map<std::string, std::string> curr_cls;
+            std::vector<std::vector<fs::path>> bucket_dex_files(NUM_BUCKETS);
+            if (fs::is_directory(app_classes)) {
+                for (const auto& e : fs::recursive_directory_iterator(app_classes)) {
+                    if (e.is_regular_file() && e.path().extension() == ".class") {
+                        std::string rel = fs::relative(e.path(), app_classes).generic_string();
+                        curr_cls[rel] = file_stat_sig(e.path());
+                        fs::path dex_rel = fs::path(rel).replace_extension(".dex");
+                        bucket_dex_files[bucket_for(rel)].push_back(per_class_dir / dex_rel);
+                    }
+                }
+            }
+            auto prev_cls = fs::exists(cls_manifest_path) ? spinel::load_manifest(cls_manifest_path) : std::map<std::string, std::string>{};
+            std::vector<fs::path> changed_cls;
+            std::vector<std::string> removed_cls;
+            std::set<int> dirty_buckets;
+            for (const auto& [rel, sig] : curr_cls) {
+                auto it = prev_cls.find(rel);
+                if (it == prev_cls.end() || it->second != sig) {
+                    changed_cls.push_back(app_classes / rel);
+                    dirty_buckets.insert(bucket_for(rel));
+                }
+            }
+            for (const auto& [rel, _] : prev_cls) {
+                if (!curr_cls.count(rel)) {
+                    removed_cls.push_back(rel);
+                    dirty_buckets.insert(bucket_for(rel));
+                }
+            }
+
+            // Prune stale per-class .dex files
+            for (const auto& rel : removed_cls) {
+                fs::path dex_rel = fs::path(rel).replace_extension(".dex");
+                std::error_code ec;
+                fs::remove(per_class_dir / dex_rel, ec);
+            }
+
+            if (!changed_cls.empty()) {
+                if (!require_worker()) return 1;
+                std::vector<std::string> dreq = {
+                    "MIN_API=" + min_sdk,
+                    "MODE=PER_CLASS",
+                    "OUT=" + per_class_dir.string()
+                };
+                if (!android_jar.empty()) dreq.push_back("LIB=" + android_jar);
+                for (const auto& c : changed_cls) dreq.push_back("PROG=" + c.string());
+                for (const auto& c : mod_final_cp[dex_module]) dreq.push_back("CP=" + c);
+                RpcResult dr = worker_rpc(port, "D8", dreq);
+                std::cout << "[spinel] D8 PER_CLASS (" << changed_cls.size() << " .class files) exit="
+                          << dr.code << " in " << dr.worker_ms << " ms\n";
+                if (dr.code != 0) return dr.code;
+                spinel::save_manifest(cls_manifest_path, curr_cls);
+            }
+
+            // 2. Tier 2: 8-bucket incremental APP MERGE (only re-merges buckets touched by edited classes!)
+            int merged_buckets = 0;
+            long total_app_merge_ms = 0;
+            for (int b = 0; b < NUM_BUCKETS; ++b) {
+                fs::path bdir = app_dex_dir / ("b" + std::to_string(b));
+                if (bucket_dex_files[b].empty()) {
+                    if (fs::exists(bdir)) {
+                        std::error_code ec;
+                        fs::remove_all(bdir, ec);
+                    }
+                    continue;
+                }
+                bool need_b = dirty_buckets.count(b) > 0 || !fs::is_regular_file(bdir / "classes.dex");
+                if (need_b) {
+                    if (!require_worker()) return 1;
+                    fs::create_directories(bdir);
+                    for (const auto& e : fs::directory_iterator(bdir)) {
+                        if (e.is_regular_file() && e.path().extension() == ".dex") {
+                            std::error_code ec;
+                            fs::remove(e.path(), ec);
+                        }
+                    }
+                    std::vector<std::string> mreq = {
+                        "MIN_API=" + min_sdk,
+                        "MODE=MERGE",
+                        "OUT=" + bdir.string()
+                    };
+                    if (!android_jar.empty()) mreq.push_back("LIB=" + android_jar);
+                    for (const auto& df : bucket_dex_files[b]) {
+                        if (fs::is_regular_file(df)) mreq.push_back("PROG=" + df.string());
+                    }
+                    RpcResult mr = worker_rpc(port, "D8", mreq);
+                    total_app_merge_ms += mr.worker_ms;
+                    if (mr.code != 0) {
+                        std::cerr << "[spinel] FAILED D8 APP MERGE bucket " << b << " (exit=" << mr.code << ")\n";
+                        return mr.code;
+                    }
+                    merged_buckets++;
+                }
+                apk_dex_dirs.push_back(bdir);
+            }
+            if (merged_buckets > 0) {
+                std::cout << "[spinel] D8 APP MERGE (" << merged_buckets << "/" << NUM_BUCKETS
+                          << " buckets -> app-dex/) exit=0 in " << total_app_merge_ms << " ms\n";
+            } else {
+                std::cout << "[spinel] D8 APP MERGE: up-to-date\n";
+            }
+
+            // 3. Tier 1: Pre-dex third-party JARs & compiled sibling modules -> cached deps-dex/ (0 ms on warm edits!)
+            bool do_predex = predex_deps || !no_predex_deps;
+            if (do_predex) {
+                fs::create_directories(dex_cache_dir);
+                fs::create_directories(deps_dex_dir);
+                std::vector<fs::path> dep_dex_zips;
+                int cache_hits = 0, cache_misses = 0;
+                long predex_ms = 0;
+                for (const auto& cp_entry : mod_final_cp[dex_module]) {
+                    fs::path p(cp_entry);
+                    if (!fs::exists(p)) continue;
+                    if (fs::is_regular_file(p) && p.extension() == ".jar") {
+                        std::string fname = p.filename().string();
+                        if (fname == "android.jar" || fname == "core-lambda-stubs.jar" || fname == "optional.jar" ||
+                            fname == "r-classes.jar" || cp_entry.find("compile_r_class_jar") != std::string::npos) continue;
+                        std::string extra_tag = (fname != "R.jar") ? "|noR2" : "";
+                        std::string key = spinel::hash_str_hex(cp_entry + "|" + file_stat_sig(p) + "|" + min_sdk + extra_tag);
+                        fs::path cached_zip = dex_cache_dir / (key + ".dex.zip");
+                        if (fs::is_regular_file(cached_zip)) {
+                            cache_hits++;
+                            dep_dex_zips.push_back(cached_zip);
+                        } else {
+                            if (!require_worker()) return 1;
+                            fs::path tmp_zip = dex_cache_dir / (key + ".tmp.zip");
+                            std::vector<std::string> jreq = {
+                                "MIN_API=" + min_sdk,
+                                "MODE=INTERMEDIATE",
+                                "OUT=" + tmp_zip.string(),
+                                "PROG=" + p.string()
+                            };
+                            if (!android_jar.empty()) jreq.push_back("LIB=" + android_jar);
+                            for (const auto& c : mod_final_cp[dex_module]) {
+                                if (c != cp_entry) jreq.push_back("CP=" + c);
+                            }
+                            RpcResult jr = worker_rpc(port, "D8", jreq);
+                            predex_ms += jr.worker_ms;
+                            if (jr.code != 0) {
+                                std::error_code ec;
+                                fs::remove(tmp_zip, ec);
+                                std::cerr << "[spinel] WARNING: pre-dex failed for " << fname << "\n";
+                                continue;
+                            }
+                            if (fs::is_regular_file(tmp_zip)) {
+                                std::error_code ec;
+                                fs::rename(tmp_zip, cached_zip, ec);
+                                dep_dex_zips.push_back(cached_zip);
+                                cache_misses++;
+                            }
+                        }
+                    } else if (fs::is_directory(p)) {
+                        fs::path dep_zip = p.parent_path() / "dep.dex.zip";
+                        fs::path dep_man = p.parent_path() / "files.manifest";
+                        bool needs_dex = !fs::is_regular_file(dep_zip);
+                        if (!needs_dex && fs::is_regular_file(dep_man)) {
+                            std::error_code ec;
+                            if (fs::last_write_time(dep_man, ec) > fs::last_write_time(dep_zip, ec)) needs_dex = true;
+                        }
+                        if (needs_dex) {
+                            if (!require_worker()) return 1;
+                            std::vector<std::string> sreq = {
+                                "MIN_API=" + min_sdk,
+                                "MODE=INTERMEDIATE",
+                                "OUT=" + dep_zip.string(),
+                                "PROG=" + p.string()
+                            };
+                            if (!android_jar.empty()) sreq.push_back("LIB=" + android_jar);
+                            RpcResult sr = worker_rpc(port, "D8", sreq);
+                            predex_ms += sr.worker_ms;
+                            if (sr.code == 0 && fs::is_regular_file(dep_zip)) {
+                                dep_dex_zips.push_back(dep_zip);
+                                cache_misses++;
+                            }
+                        } else {
+                            dep_dex_zips.push_back(dep_zip);
+                            cache_hits++;
+                        }
+                    }
+                }
+                if (cache_hits > 0 || cache_misses > 0) {
+                    std::cout << "[spinel] PRE-DEX CACHE: " << cache_hits << " hits, "
+                              << cache_misses << " newly dexed in " << predex_ms << " ms\n";
+                }
+
+                // Check if deps-dex/ is already merged for this exact set of dep_dex_zips
+                std::vector<std::string> dep_sigs;
+                for (const auto& dz : dep_dex_zips) dep_sigs.push_back(dz.string() + "|" + file_stat_sig(dz));
+                std::string deps_hash = spinel::hash_vec_hex(dep_sigs);
+                auto prev_deps_man = fs::exists(deps_dex_manifest) ? spinel::load_manifest(deps_dex_manifest) : std::map<std::string, std::string>{};
+                bool need_deps_merge = !dep_dex_zips.empty() &&
+                                       (prev_deps_man["__DEPS__"] != deps_hash || !fs::is_regular_file(deps_dex_dir / "classes.dex"));
+                if (need_deps_merge) {
+                    if (!require_worker()) return 1;
+                    for (const auto& e : fs::directory_iterator(deps_dex_dir)) {
+                        if (e.is_regular_file() && e.path().extension() == ".dex") {
+                            std::error_code ec;
+                            fs::remove(e.path(), ec);
+                        }
+                    }
+                    std::vector<std::string> dmreq = {
+                        "MIN_API=" + min_sdk,
+                        "MODE=MERGE",
+                        "OUT=" + deps_dex_dir.string()
+                    };
+                    if (!android_jar.empty()) dmreq.push_back("LIB=" + android_jar);
+                    for (const auto& dz : dep_dex_zips) dmreq.push_back("PROG=" + dz.string());
+                    RpcResult dmr = worker_rpc(port, "D8", dmreq);
+                    std::cout << "[spinel] D8 DEPS MERGE (" << dep_dex_zips.size()
+                              << " dep dexes -> deps-dex/) exit=" << dmr.code << " in " << dmr.worker_ms << " ms\n";
+                    if (dmr.code != 0) return dmr.code;
+                    spinel::save_manifest(deps_dex_manifest, {{"__DEPS__", deps_hash}});
+                } else if (!dep_dex_zips.empty()) {
+                    std::cout << "[spinel] D8 DEPS MERGE: up-to-date (cached)\n";
+                }
+                if (fs::is_regular_file(deps_dex_dir / "classes.dex")) {
+                    apk_dex_dirs.push_back(deps_dex_dir);
+                }
+            }
+        }
+
+        // Phase 4: Dynamic APK input discovery + incremental AAPT2 + incremental NDK/CMake
+        bool aapt2_changed = false;
+        bool ndk_changed = false;
+        if (auto_apk || !out_apk.empty() || !apk_res.empty() || use_aapt2 || use_ndk) {
+            if (apk_res.empty() && !use_aapt2) apk_res = discover_apk_res(am.build_dir, variant);
+            if ((apk_res.empty() || use_aapt2) && !am.manifest_file.empty() && !am.res_dirs.empty()) {
+                auto ar = spinel::run_incremental_aapt2(build_tools, android_jar, am.manifest_file, am.res_dirs, out_dir / am.safe);
+                if (ar.ok) {
+                    apk_res = ar.ap_file;
+                    aapt2_changed = ar.changed;
+                }
+            }
+            if (so_dirs.empty() && !use_ndk) discover_native_libs(am.build_dir, variant, abi, so_dirs);
+            if (abi.empty()) abi = "arm64-v8a";
+            if ((so_dirs.empty() || use_ndk) && !am.cmake_path.empty()) {
+                auto nr = spinel::run_incremental_ndk(sdk_dir, am.cmake_path, abi, min_sdk, out_dir / am.safe);
+                if (nr.ok) {
+                    so_dirs.push_back(nr.so_dir);
+                    ndk_changed = nr.changed;
+                }
+            }
+            if (assets_dirs.empty()) {
+                discover_assets_dirs(am.dir, am.build_dir, variant, assets_dirs);
+                if (assets_dirs.empty()) assets_dirs = am.assets_dirs;
+            }
+            if (out_apk.empty()) out_apk = (out_dir / am.safe / (am.safe + "-" + variant + ".apk")).string();
+        }
+
+        if (!apk_res.empty() && !out_apk.empty()) {
+            if (build_tools.empty()) {
+                std::cerr << "[spinel] ERROR: --build-tools not set and ANDROID_HOME/build-tools not found.\n";
+                return 2;
+            }
+
+            // Skip repackaging/signing on no-op when out_apk is already newer than all DEX + resources
+            bool need_package = force_repackage || compiled_cnt > 0 || aapt2_changed || ndk_changed || !fs::is_regular_file(out_apk);
+            if (!need_package) {
+                std::error_code ec;
+                auto apk_time = fs::last_write_time(out_apk, ec);
+                if (!ec) {
+                    if (fs::last_write_time(apk_res, ec) > apk_time) need_package = true;
+                    for (const auto& dd : apk_dex_dirs) {
+                        if (!fs::is_directory(dd)) continue;
+                        for (const auto& e : fs::directory_iterator(dd)) {
+                            if (e.is_regular_file() && e.path().extension() == ".dex" &&
+                                fs::last_write_time(e.path(), ec) > apk_time) {
+                                need_package = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!need_package) {
+                std::cout << "[spinel] APK up-to-date -> " << out_apk << "\n";
+            } else {
+                if (!require_worker()) return 1;
+                fs::path unsigned_apk = out_dir / am.safe / "unsigned.apk";
+                fs::path aligned_apk = out_dir / am.safe / "aligned.apk";
+                std::vector<std::string> preq = {
+                    "RES=" + apk_res,
+                    "OUT=" + unsigned_apk.string(),
+                    "ABI=" + abi
+                };
+                if (compress_dex) preq.push_back("COMPRESS_DEX=1");
+                for (const auto& dd : apk_dex_dirs) preq.push_back("DEX_DIR=" + dd.string());
+                for (const auto& sd : so_dirs) preq.push_back("SO_DIR=" + sd);
+                for (const auto& ad : assets_dirs) preq.push_back("ASSETS_DIR=" + ad);
+
+                RpcResult pr = worker_rpc(port, "PACKAGE_APK", preq);
+                std::cout << "[spinel] PACKAGE_APK exit=" << pr.code << " in " << pr.worker_ms << " ms\n";
+                if (pr.code != 0) return pr.code;
+
+#ifdef _WIN32
+                std::string zipalign_bin = (fs::path(build_tools) / "zipalign.exe").string();
+                std::string apksigner_bin = (fs::path(build_tools) / "apksigner.bat").string();
+#else
+                std::string zipalign_bin = (fs::path(build_tools) / "zipalign").string();
+                std::string apksigner_bin = (fs::path(build_tools) / "apksigner").string();
+#endif
+                auto t_za0 = std::chrono::steady_clock::now();
+                int zrc = spinel::run_process(zipalign_bin, {"-f", "-p", "4", unsigned_apk.string(), aligned_apk.string()});
+                auto za_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_za0).count();
+                std::cout << "[spinel] ZIPALIGN exit=" << zrc << " in " << za_ms << " ms\n";
+                if (zrc != 0) return zrc;
+
+                fs::path out_apk_path(out_apk);
+                if (out_apk_path.has_parent_path()) fs::create_directories(out_apk_path.parent_path());
+
+                if (!keystore.empty() && !no_sign) {
+                    // Try fast in-process apksig inside SpinelWorker first; fallback to apksigner CLI
+                    RpcResult sr = worker_rpc(port, "SIGN_APK", {
+                        "KS=" + keystore,
+                        "KS_PASS=" + ks_pass,
+                        "KEY_PASS=" + key_pass,
+                        "IN=" + aligned_apk.string(),
+                        "OUT=" + out_apk
+                    }, /*quiet=*/true);
+                    if (sr.code == 0) {
+                        std::cout << "[spinel] SIGN_APK (in-process) exit=0 in " << sr.worker_ms << " ms\n";
+                    } else {
+                        auto t_sg0 = std::chrono::steady_clock::now();
+                        int src = spinel::run_process(apksigner_bin, {
+                            "sign", "--ks", keystore,
+                            "--ks-pass", ks_pass,
+                            "--key-pass", key_pass,
+                            "--out", out_apk,
+                            aligned_apk.string()
+                        });
+                        auto sg_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_sg0).count();
+                        std::cout << "[spinel] APKSIGNER exit=" << src << " in " << sg_ms << " ms\n";
+                        if (src != 0) return src;
+                    }
+                } else {
+                    std::error_code ec;
+                    fs::copy_file(aligned_apk, out_apk_path, fs::copy_options::overwrite_existing, ec);
+                    if (ec) {
+                        std::cerr << "[spinel] ERROR copying unsigned aligned APK to " << out_apk << ": " << ec.message() << "\n";
+                        return 1;
+                    }
+                    std::cout << "[spinel] Wrote unsigned aligned APK -> " << out_apk << "\n";
+                }
+            }
+
+            if (do_install) {
+                std::string adb_bin = "adb";
+                if (!sdk_dir.empty()) {
+#ifdef _WIN32
+                    fs::path cand = fs::path(sdk_dir) / "platform-tools" / "adb.exe";
+#else
+                    fs::path cand = fs::path(sdk_dir) / "platform-tools" / "adb";
+#endif
+                    if (fs::is_regular_file(cand)) adb_bin = cand.string();
+                }
+                auto t_adb0 = std::chrono::steady_clock::now();
+                int arc = spinel::run_process(adb_bin, {"install", "-r", out_apk});
+                auto adb_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_adb0).count();
+                std::cout << "[spinel] ADB INSTALL exit=" << arc << " in " << adb_ms << " ms\n";
+                if (arc != 0) return arc;
+
+                if (do_launch) {
+                    std::string app_id = !am.application_id.empty() ? am.application_id : am.ns;
+                    if (!app_id.empty()) {
+                        spinel::run_process(adb_bin, {"shell", "monkey", "-p", app_id, "-c", "android.intent.category.LAUNCHER", "1"});
+                    }
+                }
+            }
+        }
+    }
+
+    // Unit tests (`spinel test` — equivalent to Gradle's testDebugUnitTest, JUnit 4 + JUnit 5)
+    if (run_tests) {
+        fs::path runner_dir = spinel::ensure_test_runner_compiled(get_exe_dir(), default_cache_root());
+        if (runner_dir.empty()) {
+            std::cerr << "[spinel] ERROR: SpinelTestRunner.class / SpinelTestRunner.java not found.\n";
+            return 1;
+        }
+        int test_mods_run = 0;
+        int test_failures = 0;
+        for (const auto& mp : topo.order) {
+            if (!only_module.empty() && mp != only_module) continue;
+            const Module& m = mods.at(mp);
+            if (m.test_sources.empty()) continue;
+
+            fs::path mod_out = out_dir / m.safe;
+            fs::path test_classes = mod_out / "test-classes";
+            fs::path test_ic = mod_out / "test-ic";
+            fs::path test_man = mod_out / "test-files.manifest";
+            fs::create_directories(mod_out);
+
+            // Build test compile classpath (own classes + compiled deps + extracted testClasspath)
+            std::vector<std::string> tcp;
+            std::set<std::string> seen_tcp;
+            auto add_cp = [&](const std::string& p) {
+                if (seen_tcp.insert(p).second && fs::exists(p)) tcp.push_back(p);
+            };
+            add_cp((mod_out / "classes").string());
+            for (const auto& d_path : m.deps) {
+                if (mods.count(d_path)) add_cp((out_dir / mods.at(d_path).safe / "classes").string());
+            }
+            for (const auto& entry : m.test_classpath) {
+                std::string mapped = entry;
+                for (const auto& [d_dir, d_path] : dir_to_mod) {
+                    if (spinel::path_starts_with_dir(entry, d_dir)) {
+                        fs::path dep_cls = out_dir / mods.at(d_path).safe / "classes";
+                        if (fs::exists(dep_cls) &&
+                            (entry.find("compile_library_classes_jar") != std::string::npos ||
+                             entry.find("kotlin-classes") != std::string::npos ||
+                             entry.find("classes") != std::string::npos)) {
+                            mapped = dep_cls.string();
+                        }
+                        break;
+                    }
+                }
+                add_cp(mapped);
+            }
+
+            // Incremental hash diff on test_sources
+            bool has_prev = fs::exists(test_man) && fs::exists(test_classes) && fs::exists(test_ic);
+            auto prev_tman = has_prev ? spinel::load_manifest(test_man) : std::map<std::string, std::string>{};
+            std::map<std::string, std::string> curr_tman;
+            curr_tman["__CONFIG__"] = spinel::hash_vec_hex(tcp) + ":" + spinel::hash_vec_hex(m.test_args);
+            std::vector<std::string> t_java;
+            bool has_t_kt = false;
+            for (const auto& s : m.test_sources) {
+                auto it = prev_tman.find(s);
+                curr_tman[s] = spinel::fast_hash_file(s, it == prev_tman.end() ? "" : it->second);
+                if (spinel::ends_with_ci(s, ".kt")) has_t_kt = true;
+                if (spinel::ends_with_ci(s, ".java")) t_java.push_back(s);
+            }
+            std::vector<std::string> t_mod, t_rem;
+            bool t_cfg_chg = !has_prev || (prev_tman["__CONFIG__"] != curr_tman["__CONFIG__"]);
+            if (!t_cfg_chg) {
+                for (const auto& [k, v] : curr_tman) {
+                    if (k == "__CONFIG__") continue;
+                    auto it = prev_tman.find(k);
+                    if (it == prev_tman.end() || spinel::entry_content_hash(it->second) != spinel::entry_content_hash(v))
+                        t_mod.push_back(k);
+                }
+                for (const auto& [k, _] : prev_tman) {
+                    if (k != "__CONFIG__" && !curr_tman.count(k)) t_rem.push_back(k);
+                }
+            }
+
+            if (t_cfg_chg || !t_mod.empty() || !t_rem.empty()) {
+                if (!require_worker()) return 1;
+                std::ostringstream tcp_joined;
+                for (size_t i = 0; i < tcp.size(); ++i) {
+                    if (i) tcp_joined << CP_SEP;
+                    tcp_joined << tcp[i];
+                }
+                long t_kt_ms = 0;
+                if (has_t_kt) {
+                    std::vector<std::string> req;
+                    req.push_back("DEST=" + test_classes.string());
+                    req.push_back("IC_DIR=" + test_ic.string());
+                    req.push_back(std::string("MODE=") + (t_cfg_chg ? "CLEAN" : "INC"));
+                    for (const auto& s : m.test_sources) req.push_back("SRC=" + s);
+                    for (const auto& s : t_mod) req.push_back("MOD=" + s);
+                    for (const auto& s : t_rem) req.push_back("REM=" + s);
+                    bool has_xp = false;
+                    for (size_t i = 0; i < m.test_args.size(); ++i) {
+                        if (m.test_args[i] == "-d" && i + 1 < m.test_args.size()) { i++; continue; }
+                        if (m.test_args[i] == "-no-jdk") continue;
+                        if (m.test_args[i].rfind("-Xfriend-paths=", 0) == 0) continue;
+                        if (m.test_args[i].rfind("-Xplugin=", 0) == 0) has_xp = true;
+                        req.push_back("ARG=" + m.test_args[i]);
+                    }
+                    req.push_back("ARG=-Xfriend-paths=" + (mod_out / "classes").string());
+                    req.push_back("ARG=-classpath");
+                    req.push_back("ARG=" + tcp_joined.str());
+                    req.push_back("ARG=-Xuse-fast-jar-file-system");
+                    req.push_back("ARG=-Xbackend-threads=" + std::to_string(host.backend_threads));
+                    if (!has_xp && !m.test_plugin_classpath.empty()) {
+                        std::set<std::string> sp;
+                        std::ostringstream ps;
+                        bool first = true;
+                        for (const auto& pj : m.test_plugin_classpath) {
+                            if (sp.insert(pj).second) { if (!first) ps << ","; ps << pj; first = false; }
+                        }
+                        req.push_back("ARG=-Xplugin=" + ps.str());
+                    }
+                    RpcResult bta = worker_rpc(port, "BTA_COMPILE", req);
+                    t_kt_ms = bta.worker_ms;
+                    if (bta.code != 0) {
+                        std::cerr << "[spinel] FAILED test compile " << m.path << " (exit=" << bta.code << ")\n";
+                        return bta.code;
+                    }
+                } else {
+                    fs::create_directories(test_classes);
+                    fs::create_directories(test_ic);
+                }
+                long t_j_ms = 0;
+                if (!t_java.empty()) {
+                    std::vector<std::string> jreq = {
+                        test_classes.string(),
+                        test_classes.string() + CP_SEP + tcp_joined.str(),
+                        jvm_target
+                    };
+                    for (const auto& j : t_java) jreq.push_back(j);
+                    RpcResult jr = worker_rpc(port, "JAVAC", jreq);
+                    t_j_ms = jr.worker_ms;
+                    if (jr.code != 0) return jr.code;
+                }
+                spinel::save_manifest(test_man, curr_tman);
+                std::cout << "  [OK] " << m.path << ":test ("
+                          << (t_cfg_chg ? "CLEAN" : ("INC " + std::to_string(t_mod.size()) + " mod"))
+                          << ") in " << (t_kt_ms + t_j_ms) << " ms\n";
+            }
+
+            // Assemble test runtime classpath and launch SpinelTestRunner via Java @argfile (no 32KB cmdline limit)
+            std::vector<std::string> rcp;
+            std::set<std::string> seen_r;
+            auto add_r = [&](const std::string& p) {
+                if (seen_r.insert(p).second && fs::exists(p)) rcp.push_back(p);
+            };
+            add_r(runner_dir.string());
+            add_r(test_classes.string());
+            add_r((mod_out / "classes").string());
+            for (const auto& d_path : m.deps) {
+                if (mods.count(d_path)) add_r((out_dir / mods.at(d_path).safe / "classes").string());
+            }
+            for (const auto& e : m.test_runtime_classpath) add_r(e);
+            for (const auto& e : tcp) add_r(e);
+
+            std::ostringstream rcp_str;
+            for (size_t i = 0; i < rcp.size(); ++i) {
+                if (i) rcp_str << CP_SEP;
+                rcp_str << rcp[i];
+            }
+
+            auto fwd = [](std::string s) {
+                for (char& c : s) if (c == '\\') c = '/';
+                return s;
+            };
+            fs::path argfile = mod_out / "test-java.args";
+            {
+                std::ofstream af(argfile, std::ios::trunc);
+                af << "-cp\n\"" << fwd(rcp_str.str()) << "\"\n";
+                af << "SpinelTestRunner\n";
+                af << "\"" << fwd(test_classes.string()) << "\"\n";
+                if (!test_filter.empty()) {
+                    af << "--filter\n\"" << test_filter << "\"\n";
+                }
+            }
+            std::cout << "[spinel] Running unit tests for " << m.path << "...\n";
+            int trc = spinel::run_process("java", {"@" + argfile.string()}, false);
+            test_mods_run++;
+            if (trc != 0) test_failures++;
+        }
+        if (test_mods_run == 0) {
+            std::cout << "[spinel] No unit test sources found" << (only_module.empty() ? "" : (" in " + only_module))
+                      << ". Run 'spinel extract' if your build-graph.json predates test extraction.\n";
+        }
+        auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t_total0).count();
+        std::cout << "[spinel] TEST TOTAL WALL TIME: " << total_ms << " ms\n";
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return (test_failures > 0) ? 1 : 0;
+    }
+
+    // Fast in-process bytecode linkage check (`spinel check [module]`)
+    if (run_check) {
+        if (!require_worker()) return 1;
+        std::string target = !only_module.empty() ? only_module : ":desktop:app";
+        if (!mods.count(target)) {
+            std::cerr << "[spinel] ERROR: module '" << target << "' not found in graph.\n";
+            return 2;
+        }
+        const Module& cm = mods.at(target);
+        std::vector<std::string> req;
+        fs::path self_cls = out_dir / cm.safe / "classes";
+        if (fs::is_directory(self_cls)) req.push_back("SCAN=" + self_cls.string());
+        for (const auto& d : cm.deps) {
+            if (mods.count(d)) {
+                fs::path dc = out_dir / mods.at(d).safe / "classes";
+                if (fs::is_directory(dc)) req.push_back("SCAN=" + dc.string());
+            }
+        }
+        const auto& cp_src = !cm.runtime_classpath.empty() ? cm.runtime_classpath : mod_final_cp[target];
+        for (const auto& e : cp_src) req.push_back("CP=" + e);
+        for (const auto& p : check_prefixes) req.push_back("PREFIX=" + p);
+        RpcResult cr = worker_rpc(port, "CHECK_LINKAGE", req);
+        std::cout << "[spinel] CHECK_LINKAGE (" << target << ") " << cr.header_line << "\n";
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return cr.code;
+    }
+
+    // In-process R8 shrinking (`spinel r8 [module] --r8-mode DEX|CLASSFILE --pg-conf ...`)
+    if (run_r8) {
+        if (!require_worker()) return 1;
+        std::string target = !only_module.empty() ? only_module : ":app";
+        if (!mods.count(target)) {
+            std::cerr << "[spinel] ERROR: module '" << target << "' not found in graph.\n";
+            return 2;
+        }
+        const Module& rm = mods.at(target);
+        std::string mode_up = r8_mode;
+        for (char& c : mode_up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        fs::path out_p = !r8_out.empty() ? fs::path(r8_out)
+                       : (mode_up == "CLASSFILE" ? (out_dir / rm.safe / (rm.safe + "-shrunk.jar"))
+                                                 : (out_dir / rm.safe / "r8-dex"));
+        std::vector<std::string> req = {
+            "MODE=" + mode_up,
+            "MIN_API=" + min_sdk,
+            "OUT=" + out_p.string()
+        };
+        if (mode_up != "CLASSFILE" && !android_jar.empty()) req.push_back("LIB=" + android_jar);
+        fs::path self_cls = out_dir / rm.safe / "classes";
+        if (fs::is_directory(self_cls)) req.push_back("PROG=" + self_cls.string());
+        for (const auto& d : rm.deps) {
+            if (mods.count(d)) {
+                fs::path dc = out_dir / mods.at(d).safe / "classes";
+                if (fs::is_directory(dc)) req.push_back("PROG=" + dc.string());
+            }
+        }
+        for (const auto& pg : pg_confs) req.push_back("PG_CONF=" + pg);
+        RpcResult rr = worker_rpc(port, "R8", req);
+        std::cout << "[spinel] R8 (" << mode_up << " -> " << out_p.string() << ") exit="
+                  << rr.code << " in " << rr.worker_ms << " ms\n";
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return rr.code;
+    }
+
+    // Desktop distribution packaging (`spinel package [module] [--strip-natives] [--jlink-modules ...] [--zip ...]`)
+    if (run_package) {
+        if (!require_worker()) return 1;
+        std::string target = !only_module.empty() ? only_module : ":desktop:app";
+        if (!mods.count(target)) {
+            std::cerr << "[spinel] ERROR: module '" << target << "' not found in graph.\n";
+            return 2;
+        }
+        const Module& pm = mods.at(target);
+        fs::path dist_dir = out_dir / pm.safe / "dist";
+        fs::path zip_out = !dist_zip.empty() ? fs::path(dist_zip) : (out_dir / pm.safe / (pm.safe + "-dist.zip"));
+        fs::create_directories(dist_dir);
+
+        // Optional jlink trimmed JRE
+        if (!jlink_modules.empty()) {
+            fs::path jre_dir = dist_dir / "runtime";
+            if (!fs::is_directory(jre_dir)) {
+                auto t_jl0 = std::chrono::steady_clock::now();
+                int jrc = spinel::run_process("jlink", {
+                    "--add-modules", jlink_modules,
+                    "--strip-debug", "--no-man-pages", "--no-header-files",
+                    "--compress=zip-6",
+                    "--output", jre_dir.string()
+                }, false);
+                auto jl_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t_jl0).count();
+                std::cout << "[spinel] JLINK exit=" << jrc << " in " << jl_ms << " ms\n";
+                if (jrc != 0) return jrc;
+            }
+        }
+
+        // Generate clean launch script with extracted runJvmArgs
+        if (!pm.main_class.empty()) {
+#ifdef _WIN32
+            fs::path launcher = dist_dir / (pm.safe + ".bat");
+            std::ofstream lf(launcher, std::ios::trunc);
+            lf << "@echo off\r\nsetlocal\r\nset \"DIR=%~dp0\"\r\n"
+               << "if exist \"%DIR%runtime\\bin\\java.exe\" (set \"JAVA=%DIR%runtime\\bin\\java.exe\") else (set \"JAVA=java\")\r\n"
+               << "\"%JAVA%\"";
+            for (const auto& ja : pm.run_jvm_args) lf << " \"" << ja << "\"";
+            lf << " -cp \"%DIR%lib\\*\" " << pm.main_class << " %*\r\n";
+#else
+            fs::path launcher = dist_dir / (pm.safe + ".sh");
+            std::ofstream lf(launcher, std::ios::trunc);
+            lf << "#!/usr/bin/env bash\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+               << "JAVA=\"java\"; [ -x \"$DIR/runtime/bin/java\" ] && JAVA=\"$DIR/runtime/bin/java\"\n"
+               << "exec \"$JAVA\"";
+            for (const auto& ja : pm.run_jvm_args) lf << " \"" << ja << "\"";
+            lf << " -cp \"$DIR/lib/*\" " << pm.main_class << " \"$@\"\n";
+#endif
+        }
+
+        std::vector<std::string> req = {
+            "DIST=" + dist_dir.string(),
+            "ZIP=" + zip_out.string()
+        };
+        if (strip_natives) req.push_back("STRIP_SQLITE=1");
+#ifdef _WIN32
+        req.push_back("KEEP_OS=Windows");
+#elif defined(__APPLE__)
+        req.push_back("KEEP_OS=Mac");
+#else
+        req.push_back("KEEP_OS=Linux");
+#endif
+        fs::path self_cls = out_dir / pm.safe / "classes";
+        if (fs::is_directory(self_cls)) req.push_back("CLASSES=" + self_cls.string());
+        for (const auto& d : pm.deps) {
+            if (mods.count(d)) {
+                fs::path dc = out_dir / mods.at(d).safe / "classes";
+                if (fs::is_directory(dc)) req.push_back("CLASSES=" + dc.string());
+            }
+        }
+        const auto& cp_src = !pm.runtime_classpath.empty() ? pm.runtime_classpath : mod_final_cp[target];
+        for (const auto& e : cp_src) {
+            if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar")) req.push_back("JAR=" + e);
+        }
+        RpcResult pr = worker_rpc(port, "PACKAGE_DESKTOP", req);
+        std::cout << "[spinel] PACKAGE_DESKTOP (" << zip_out.string() << ") " << pr.header_line << "\n";
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return pr.code;
+    }
+
+    // JVM Desktop `spinel run` (launches mainClass via @argfile with extracted runJvmArgs, systemProperties & workingDir)
+    if (run_jvm_desktop && mods.count(only_module)) {
+        const Module& rm = mods.at(only_module);
+
+        // If an already-configured host CMake build dir (e.g., desktop/native-build/build.ninja) exists, run incremental cmake --build
+        for (const auto& cand : {fs::path(rm.dir) / "native-build", fs::path(rm.dir).parent_path() / "native-build"}) {
+            if (fs::is_regular_file(cand / "build.ninja")) {
+                std::cout << "[spinel] Incremental host CMake build -> " << cand.string() << "\n";
+                int crc = spinel::run_process("cmake", {"--build", cand.string()}, false);
+                if (crc != 0) {
+                    std::cerr << "[spinel] WARNING: host CMake build failed (exit=" << crc << ")\n";
+                }
+                break;
+            }
+        }
+
+        std::vector<std::string> rcp;
+        std::set<std::string> seen_rcp;
+        fs::path self_cls = out_dir / rm.safe / "classes";
+        if (fs::is_directory(self_cls) && seen_rcp.insert(self_cls.string()).second) rcp.push_back(self_cls.string());
+        for (const auto& d_path : rm.deps) {
+            auto dit = mods.find(d_path);
+            if (dit == mods.end()) continue;
+            fs::path dc = out_dir / dit->second.safe / "classes";
+            if (fs::is_directory(dc) && seen_rcp.insert(dc.string()).second) rcp.push_back(dc.string());
+        }
+        const auto& base_rcp = !rm.runtime_classpath.empty() ? rm.runtime_classpath : mod_final_cp[only_module];
+        for (const auto& e : base_rcp) {
+            if (seen_rcp.insert(e).second && fs::exists(e)) rcp.push_back(e);
+        }
+        std::ostringstream cp_str;
+        for (size_t i = 0; i < rcp.size(); ++i) {
+            if (i) cp_str << CP_SEP;
+            cp_str << rcp[i];
+        }
+        auto fwd = [](std::string s) {
+            for (char& c : s) if (c == '\\') c = '/';
+            return s;
+        };
+        fs::path argfile = out_dir / rm.safe / "run-java.args";
+        fs::create_directories(argfile.parent_path());
+        {
+            std::ofstream af(argfile, std::ios::trunc);
+            for (const auto& ja : rm.run_jvm_args) {
+                af << "\"" << fwd(ja) << "\"\n";
+            }
+            af << "-cp\n\"" << fwd(cp_str.str()) << "\"\n";
+            af << rm.main_class << "\n";
+        }
+        std::cout << "[spinel] Launching JVM desktop app: " << rm.main_class
+                  << " (" << rm.run_jvm_args.size() << " JVM args)\n";
+        int jrc = spinel::run_process("java", {"@" + argfile.string()}, false, rm.run_working_dir);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return jrc;
+    }
+
+    // Watch mode (`spinel watch`): re-invoke self whenever any tracked source file changes
+    if (watch_mode) {
+        std::cout << "[spinel] Watching for file changes (Ctrl+C to stop)...\n";
+        std::map<std::string, std::string> snap;
+        for (const auto& mp : topo.order) {
+            if (!target_mods.empty() && !target_mods.count(mp)) continue;
+            const Module& m = mods.at(mp);
+            for (const auto& s : m.sources) snap[s] = spinel::file_stat_sig(s);
+            for (const auto& s : m.java_sources) snap[s] = spinel::file_stat_sig(s);
+        }
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            bool changed = false;
+            for (auto& [p, sig] : snap) {
+                std::string cur = spinel::file_stat_sig(p);
+                if (cur != sig) { sig = cur; changed = true; }
+            }
+            if (changed) {
+                std::vector<std::string> rargs = {"build"};
+                if (!only_module.empty()) rargs.push_back(only_module);
+                rargs.push_back("--graph"); rargs.push_back(graph_path);
+                rargs.push_back("--out"); rargs.push_back(out_dir.string());
+                rargs.push_back("--no-autoextract");
+                spinel::run_process(argv[0], rargs, false);
+            }
+        }
+    }
+
+    auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t_total0).count();
+    std::cout << "[spinel] TOTAL WALL TIME: " << total_ms << " ms\n";
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
+}
