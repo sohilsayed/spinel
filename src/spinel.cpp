@@ -1854,8 +1854,13 @@ int main(int argc, char** argv) {
 
             // 1. Diff .class files in app_classes and map each to one of 8 stable DEX buckets
             static constexpr int NUM_BUCKETS = 8;
-            bool app_dex_fast_ok = (compiled_cnt.load() == 0 && fs::is_regular_file(cls_manifest_path) &&
-                                    fs::is_regular_file(app_dex_dir / "b0" / "classes.dex"));
+            fs::path app_files_man = out_dir / am.safe / "files.manifest";
+            std::error_code ad_ec;
+            bool app_dex_fast_ok = (compiled_cnt.load() == 0 && !force_repackage &&
+                                    fs::is_regular_file(cls_manifest_path, ad_ec) &&
+                                    fs::is_regular_file(app_dex_dir / "b0" / "classes.dex", ad_ec) &&
+                                    (!fs::is_regular_file(app_files_man, ad_ec) ||
+                                     fs::last_write_time(cls_manifest_path, ad_ec) >= fs::last_write_time(app_files_man, ad_ec)));
             if (app_dex_fast_ok) {
                 for (int b = 0; b < NUM_BUCKETS; ++b) {
                     fs::path bdir = app_dex_dir / ("b" + std::to_string(b));
