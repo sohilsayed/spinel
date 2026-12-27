@@ -17,6 +17,8 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import java.util.zip.*;
 
 /**
@@ -318,33 +320,42 @@ public class SpinelWorker {
         System.out.println("READY " + server.getLocalPort() + " KOTLIN=" + kotlinVersion + " IDLE_TIMEOUT_S=" + idleTimeoutSec);
         System.out.flush();
 
-        long lastActivityMs = System.currentTimeMillis();
+        AtomicLong lastActivityMs = new AtomicLong(System.currentTimeMillis());
+        AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+        int poolSize = Math.max(2, Math.min(3, Runtime.getRuntime().availableProcessors() / 3));
+        ExecutorService pool = Executors.newFixedThreadPool(poolSize);
 
         try (KotlinToolchains.BuildSession session = toolchains.createBuildSession()) {
-            while (true) {
+            while (!shutdownRequested.get()) {
                 Socket accepted;
                 try {
                     accepted = server.accept();
                 } catch (SocketTimeoutException ste) {
-                    if (idleTimeoutMs > 0 && (System.currentTimeMillis() - lastActivityMs) >= idleTimeoutMs) {
+                    if (idleTimeoutMs > 0 && (System.currentTimeMillis() - lastActivityMs.get()) >= idleTimeoutMs) {
                         System.out.println("IDLE_TIMEOUT shutting down");
                         System.out.flush();
                         break;
                     }
                     continue;
+                } catch (SocketException se) {
+                    if (shutdownRequested.get()) break;
+                    throw se;
                 }
-                lastActivityMs = System.currentTimeMillis();
+                lastActivityMs.set(System.currentTimeMillis());
 
+                pool.submit(() -> {
                 try (Socket client = accepted;
                      BufferedReader in = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
                      PrintWriter out = new PrintWriter(new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8), true)) {
 
                     String cmd = in.readLine();
-                    if (cmd == null) continue;
+                    if (cmd == null) return;
                     if (cmd.equals("SHUTDOWN")) {
                         out.println("CODE=0 MS=0");
                         out.println("BYE");
-                        break;
+                        shutdownRequested.set(true);
+                        try { server.close(); } catch (IOException ignored) {}
+                        return;
                     }
                     List<String> lines = new ArrayList<>();
                     String line;
@@ -394,9 +405,6 @@ public class SpinelWorker {
                                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                                 int code = (res == CompilationResult.COMPILATION_SUCCESS) ? 0 : 1;
                                 out.println("CODE=" + code + " MS=" + ms + " RESULT=" + res);
-                                if (mode.equals("CLEAN") && sources.size() >= 200) {
-                                    System.gc();
-                                }
                                 if (code != 0) {
                                     List<String> allLines = new ArrayList<>();
                                     for (String err : logger.errors) {
@@ -576,7 +584,7 @@ public class SpinelWorker {
                                             for (String de : d8Errors) out.println("LOG:D8: " + de);
                                             out.println("LOG:" + retryT.toString());
                                             out.println("DONE");
-                                            continue;
+                                            return;
                                         }
                                     } else {
                                         long ms = (System.nanoTime() - t0) / 1_000_000L;
@@ -584,7 +592,7 @@ public class SpinelWorker {
                                         for (String de : d8Errors) out.println("LOG:D8: " + de);
                                         out.println("LOG:" + d8t.toString());
                                         out.println("DONE");
-                                        continue;
+                                        return;
                                     }
                                 }
                                 long ms = (System.nanoTime() - t0) / 1_000_000L;
@@ -819,11 +827,12 @@ public class SpinelWorker {
                             } else {
                                 Path libDir = distDir.resolve("lib");
                                 Files.createDirectories(libDir);
-                                // Pack compiled classes dirs into app-classes.jar
+                                // Pack compiled classes dirs into app-classes.jar (BEST_SPEED for fast local packaging)
                                 if (!classDirs.isEmpty()) {
                                     Path appJar = libDir.resolve("app-classes.jar");
                                     Set<String> seen = new HashSet<>();
                                     try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(appJar), 1 << 20))) {
+                                        zos.setLevel(Deflater.BEST_SPEED);
                                         for (Path cd : classDirs) {
                                             if (!Files.isDirectory(cd)) continue;
                                             try (var stream = Files.walk(cd)) {
@@ -848,11 +857,17 @@ public class SpinelWorker {
                                     String fn = j.getFileName().toString();
                                     Path dst = libDir.resolve(fn);
                                     if (stripSqlite && fn.startsWith("sqlite-jdbc") && fn.endsWith(".jar")) {
-                                        copyJarStrippingNatives(j, dst, keepOs);
+                                        if (!Files.isRegularFile(dst) || Files.getLastModifiedTime(dst).compareTo(Files.getLastModifiedTime(j)) < 0) {
+                                            copyJarStrippingNatives(j, dst, keepOs);
+                                            copied++;
+                                        }
                                     } else {
-                                        Files.copy(j, dst, StandardCopyOption.REPLACE_EXISTING);
+                                        if (!Files.isRegularFile(dst) || Files.size(dst) != Files.size(j) ||
+                                            !Files.getLastModifiedTime(dst).equals(Files.getLastModifiedTime(j))) {
+                                            Files.copy(j, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                                            copied++;
+                                        }
                                     }
-                                    copied++;
                                 }
                                 if (outZip != null) {
                                     zipDirectory(distDir, outZip);
@@ -871,10 +886,14 @@ public class SpinelWorker {
                         out.println("LOG:Unknown command: " + cmd);
                         out.println("DONE");
                     }
-                    lastActivityMs = System.currentTimeMillis();
-                }
+                    lastActivityMs.set(System.currentTimeMillis());
+                } catch (IOException ignored) {}
+                });
             }
+        } finally {
+            pool.shutdown();
+            try { pool.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
         }
-        server.close();
+        if (!server.isClosed()) server.close();
     }
 }

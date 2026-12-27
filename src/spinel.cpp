@@ -32,6 +32,10 @@ static constexpr const char* CP_SEP = ":";
 #include "tasks.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <future>
+#include <mutex>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -50,6 +54,7 @@ namespace fs = std::filesystem;
 struct HostProfile {
     unsigned int cores = 2;
     uint64_t total_ram_mb = 4096;
+    uint64_t avail_ram_mb = 2048;
     int backend_threads = 1;
 };
 
@@ -62,19 +67,25 @@ static HostProfile detect_host() {
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
         hp.total_ram_mb = static_cast<uint64_t>(ms.ullTotalPhys / (1024ULL * 1024ULL));
+        hp.avail_ram_mb = static_cast<uint64_t>(ms.ullAvailPhys / (1024ULL * 1024ULL));
     }
 #elif defined(__linux__)
     std::ifstream mi("/proc/meminfo");
     std::string key, unit;
     uint64_t kb = 0;
+    bool got_total = false, got_avail = false;
     while (mi >> key >> kb >> unit) {
-        if (key == "MemTotal:") { hp.total_ram_mb = kb / 1024; break; }
+        if (key == "MemTotal:") { hp.total_ram_mb = kb / 1024; got_total = true; }
+        else if (key == "MemAvailable:") { hp.avail_ram_mb = kb / 1024; got_avail = true; }
+        if (got_total && got_avail) break;
     }
+    if (!got_avail) hp.avail_ram_mb = hp.total_ram_mb / 2;
 #elif defined(__APPLE__)
     uint64_t mem = 0;
     size_t len = sizeof(mem);
     if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) {
         hp.total_ram_mb = mem / (1024 * 1024);
+        hp.avail_ram_mb = hp.total_ram_mb / 2;
     }
 #endif
     // Default to 1 backend thread for deterministic, race-free JVM IR codegen
@@ -307,6 +318,9 @@ static std::vector<std::string> find_java_sources(const std::string& mod_dir, co
     std::vector<std::string> roots = {
         mod_dir + "/src/main/java",
         mod_dir + "/src/" + variant + "/java",
+        mod_dir + "/src/jvmMain/java",
+        mod_dir + "/src/desktopMain/java",
+        mod_dir + "/src/commonMain/java",
         build_dir + "/generated/source/buildConfig/" + variant,
         build_dir + "/generated/aidl_source_output_dir/" + variant + "/out",
         build_dir + "/generated/data_binding_base_class_source_out/" + variant + "/out"
@@ -318,6 +332,20 @@ static std::vector<std::string> find_java_sources(const std::string& mod_dir, co
             if (entry.is_regular_file() && entry.path().extension() == ".java") {
                 out.push_back(entry.path().string());
             }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+static std::vector<std::string> find_sqldelight_kt_sources(const std::string& build_dir) {
+    std::vector<std::string> out;
+    fs::path root = fs::path(build_dir) / "generated" / "sqldelight";
+    if (!fs::is_directory(root)) return out;
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".kt") {
+            out.push_back(entry.path().string());
         }
     }
     std::sort(out.begin(), out.end());
@@ -435,10 +463,14 @@ static bool ensure_worker_running(
     }
 
     std::vector<std::string> jargs = {
+        "-Xms256m",
         "-Xmx" + worker_xmx,
         "-XX:+UseG1GC",
         "-XX:+UseStringDeduplication",
         "-XX:SoftRefLRUPolicyMSPerMB=0",
+        "-XX:G1PeriodicGCInterval=30000",
+        "-XX:MaxHeapFreeRatio=35",
+        "-XX:MinHeapFreeRatio=15",
         "-cp", cp.str(),
         "SpinelWorker",
         std::to_string(port),
@@ -470,6 +502,7 @@ struct Module {
     std::vector<std::string> deps, sources, common_sources, java_sources, classpath, runtime_classpath, run_jvm_args, pluginClasspath, args;
     std::vector<std::string> test_sources, test_classpath, test_runtime_classpath, test_plugin_classpath, test_args;
     std::vector<std::string> res_dirs, assets_dirs, aidl_dirs, build_config_fields;
+    std::vector<std::string> sqldelight_tasks, sqldelight_dirs;
 };
 
 static std::string infer_build_dir(const std::string& mod_dir, const std::string& explicit_bd, const std::vector<std::string>& args) {
@@ -554,6 +587,54 @@ static void discover_native_libs(const std::string& build_dir, const std::string
     }
 }
 
+// Stable artifact identity for deduplicating compile/runtime classpath
+// entries (Gradle exposes AARs as "-api.jar" stubs at compile time and
+// full ".aar" artifacts at runtime; both must not be dexed together).
+static std::string artifact_key(const std::string& path_str) {
+    fs::path p(path_str);
+    std::string stem = p.stem().string();
+    if (spinel::ends_with_ci(stem, "-api")) stem.resize(stem.size() - 4);
+    if (stem == "classes" || stem == "R" || stem.empty()) {
+        fs::path cur = p.parent_path();
+        while (!cur.empty()) {
+            std::string c = cur.filename().string();
+            if (!c.empty() && c.find('-') != std::string::npos &&
+                std::any_of(c.begin(), c.end(), [](unsigned char ch) { return std::isdigit(ch); })) {
+                return c;
+            }
+            cur = cur.parent_path();
+        }
+    }
+    return stem;
+}
+
+static bool native_sources_newer(const std::string& cmake_file, const std::vector<std::string>& so_dirs) {
+    if (cmake_file.empty() || !fs::is_regular_file(cmake_file)) return false;
+    std::error_code ec;
+    fs::file_time_type newest_src = fs::file_time_type::min();
+    for (const auto& e : fs::recursive_directory_iterator(fs::path(cmake_file).parent_path(), ec)) {
+        if (ec || !e.is_regular_file(ec)) continue;
+        std::string ext = e.path().extension().string();
+        if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
+            ext == ".h" || ext == ".hpp" || e.path().filename() == "CMakeLists.txt") {
+            auto mt = fs::last_write_time(e.path(), ec);
+            if (!ec && mt > newest_src) newest_src = mt;
+        }
+    }
+    fs::file_time_type oldest_so = fs::file_time_type::max();
+    bool has_so = false;
+    for (const auto& sd : so_dirs) {
+        if (!fs::is_directory(sd)) continue;
+        for (const auto& e : fs::directory_iterator(sd, ec)) {
+            if (ec || !e.is_regular_file(ec) || e.path().extension() != ".so") continue;
+            auto mt = fs::last_write_time(e.path(), ec);
+            if (!ec && mt < oldest_so) oldest_so = mt;
+            has_so = true;
+        }
+    }
+    return has_so && newest_src > oldest_so;
+}
+
 static void discover_assets_dirs(const std::string& mod_dir, const std::string& build_dir, const std::string& variant, std::vector<std::string>& assets_dirs) {
     fs::path merged = fs::path(build_dir) / "intermediates" / "assets" / variant;
     if (fs::is_directory(merged)) {
@@ -622,6 +703,7 @@ int main(int argc, char** argv) {
     bool run_r8 = false;
     bool run_package = false;
     bool strip_natives = false;
+    bool no_zip = false;
     bool list_tasks = false;
     bool no_autoextract = false;
     bool show_help = false;
@@ -715,6 +797,7 @@ int main(int argc, char** argv) {
         else if (a == "--r8-out") r8_out = next();
         else if (a == "--pg-conf") pg_confs.push_back(next());
         else if (a == "--strip-natives") strip_natives = true;
+        else if (a == "--no-zip") no_zip = true;
         else if (a == "--jlink-modules") jlink_modules = next();
         else if (a == "--zip") dist_zip = next();
         else if (a == "--dex") dex_module = next();
@@ -883,16 +966,20 @@ int main(int argc, char** argv) {
     }
 
     // Auto-extract build-graph.json if missing!
+    auto resolved_extract_props = spinel::resolve_extract_props(proj_root, fs::path(graph_path), only_module, extra_gradle_props);
     if (!fs::is_regular_file(graph_path) && !no_autoextract && !proj_root.empty()) {
-        int erc = spinel::auto_extract_graph(proj_root, get_exe_dir(), fs::path(graph_path), extra_gradle_props);
+        int erc = spinel::auto_extract_graph(proj_root, get_exe_dir(), fs::path(graph_path), resolved_extract_props);
         if (erc != 0) return erc;
     }
 
-    // Smart SDK & host-RAM defaults
+    // Auto-adaptive heap budget from both total RAM and live available RAM (never starves OS/IDE)
     if (worker_xmx.empty()) {
-        if (host.total_ram_mb <= 8192) worker_xmx = "1536m";
-        else if (host.total_ram_mb <= 14336) worker_xmx = "2g";
-        else worker_xmx = "4g";
+        uint64_t total_cap = host.total_ram_mb / 3;
+        uint64_t avail_cap = (host.avail_ram_mb * 55) / 100;
+        uint64_t budget_mb = std::min(total_cap, avail_cap);
+        if (budget_mb < 1024) budget_mb = 1024;
+        if (budget_mb > 4096) budget_mb = 4096;
+        worker_xmx = std::to_string(budget_mb) + "m";
     }
     std::string sdk_dir = detect_android_sdk();
     if (build_tools.empty()) build_tools = detect_build_tools(sdk_dir);
@@ -903,8 +990,16 @@ int main(int argc, char** argv) {
     fs::create_directories(out_dir);
     fs::path dex_cache_dir = cache_dir_str.empty() ? default_cache_dir() : fs::absolute(cache_dir_str);
 
+    int max_parallel = 1;
+    if (host.total_ram_mb > 8192 && host.avail_ram_mb >= 3500) {
+        int core_cap = std::max(1, static_cast<int>(host.cores) / 3);
+        int ram_cap = (host.avail_ram_mb >= 6500) ? 3 : 2;
+        max_parallel = std::min(core_cap, ram_cap);
+    }
+
     std::cout << "[spinel] host: " << host.cores << " cores, " << host.total_ram_mb
-              << " MB RAM -> -Xbackend-threads=" << host.backend_threads << "\n";
+              << " MB RAM (" << host.avail_ram_mb << " MB avail) -> -Xmx" << worker_xmx
+              << ", parallel=" << max_parallel << ", -Xbackend-threads=" << host.backend_threads << "\n";
 
     std::ifstream gf(graph_path);
     if (!gf) {
@@ -945,7 +1040,7 @@ int main(int argc, char** argv) {
                     std::cout << "[spinel] " << stale.size()
                               << " Gradle build file(s) changed (e.g., " << stale.front()
                               << ") -> auto-re-extracting build-graph.json...\n";
-                    if (spinel::auto_extract_graph(proj_root, get_exe_dir(), fs::path(graph_path), extra_gradle_props) == 0) {
+                    if (spinel::auto_extract_graph(proj_root, get_exe_dir(), fs::path(graph_path), resolved_extract_props) == 0) {
                         std::ifstream gf2(graph_path);
                         std::ostringstream gss2;
                         gss2 << gf2.rdbuf();
@@ -994,6 +1089,8 @@ int main(int argc, char** argv) {
         m.res_dirs = spinel::to_str_vec_opt(mv, "resDirs");
         m.assets_dirs = spinel::to_str_vec_opt(mv, "assetsDirs");
         m.aidl_dirs = spinel::to_str_vec_opt(mv, "aidlDirs");
+        m.sqldelight_tasks = spinel::to_str_vec_opt(mv, "sqldelightTasks");
+        m.sqldelight_dirs = spinel::to_str_vec_opt(mv, "sqldelightDirs");
         m.deps = spinel::to_str_vec_opt(mv, "deps");
         m.sources = spinel::to_str_vec_opt(mv, "sources");
         m.common_sources = spinel::to_str_vec_opt(mv, "commonSources");
@@ -1058,9 +1155,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    int compiled_cnt = 0, skipped_cnt = 0;
+    std::atomic<int> compiled_cnt{0}, skipped_cnt{0};
+    std::mutex worker_mu, cp_mu, aar_mu, io_mu;
     bool worker_checked = false;
     auto require_worker = [&]() -> bool {
+        std::lock_guard<std::mutex> lk(worker_mu);
         if (worker_checked) return true;
         worker_checked = ensure_worker_running(port, !no_autostart, worker_xmx, idle_timeout_sec, bta_dir, kotlin_version, build_tools);
         return worker_checked;
@@ -1069,19 +1168,35 @@ int main(int argc, char** argv) {
     std::map<std::string, std::vector<std::string>> mod_final_cp;
     std::map<std::string, std::vector<std::string>> mod_sibling_deps;
 
+    // Group active modules into topological DAG waves so independent modules compile in parallel.
+    std::map<std::string, int> mod_wave;
+    int max_wave = -1;
     for (const auto& mp : topo.order) {
         if (!target_mods.empty() && !target_mods.count(mp)) continue;
         const Module& m = mods.at(mp);
-        if (m.sources.empty() && m.java_sources.empty()) continue;
+        if (m.sources.empty() && m.java_sources.empty() && m.sqldelight_tasks.empty()) continue;
+        int w = 0;
+        for (const auto& d : m.deps) {
+            auto wit = mod_wave.find(d);
+            if (wit != mod_wave.end()) w = std::max(w, wit->second + 1);
+        }
+        mod_wave[mp] = w;
+        if (w > max_wave) max_wave = w;
+    }
+    std::vector<std::vector<std::string>> waves(max_wave >= 0 ? static_cast<size_t>(max_wave + 1) : 0);
+    for (const auto& mp : topo.order) {
+        auto wit = mod_wave.find(mp);
+        if (wit != mod_wave.end()) waves[wit->second].push_back(mp);
+    }
+
+    auto compile_one = [&](const std::string& mp, int wave_concurrency) -> int {
+        const Module& m = mods.at(mp);
 
         fs::path mod_out = out_dir / m.safe;
         fs::path classes_dir = mod_out / "classes";
         fs::path ic_dir = mod_out / "ic";
         fs::path manifest_path = mod_out / "files.manifest";
         fs::create_directories(mod_out);
-
-        // Targeted codegen sync (0 ms unless .sq or moko-resources changed)
-        spinel::sync_targeted_codegen(proj_root, m.path, m.dir, variant, mod_out);
 
         std::vector<std::string> final_cp;
         std::set<std::string> seen_cp;
@@ -1105,11 +1220,14 @@ int main(int argc, char** argv) {
             // Unpack .aar classpath entries on demand via UNPACK_AAR into shared aar-cache
             if (spinel::ends_with_ci(mapped, ".aar") && fs::is_regular_file(mapped)) {
                 fs::path aar_cache = default_cache_root() / "aar-cache";
-                fs::create_directories(aar_cache);
                 std::string akey = spinel::hash_str_hex(mapped + "|" + file_stat_sig(mapped));
                 fs::path unpacked = aar_cache / (akey + ".jar");
-                if (!fs::is_regular_file(unpacked) && require_worker()) {
-                    worker_rpc(port, "UNPACK_AAR", {"AAR=" + mapped, "OUT=" + unpacked.string()}, true);
+                {
+                    std::lock_guard<std::mutex> lk(aar_mu);
+                    fs::create_directories(aar_cache);
+                    if (!fs::is_regular_file(unpacked) && require_worker()) {
+                        worker_rpc(port, "UNPACK_AAR", {"AAR=" + mapped, "OUT=" + unpacked.string()}, true);
+                    }
                 }
                 if (fs::is_regular_file(unpacked)) mapped = unpacked.string();
             }
@@ -1127,8 +1245,11 @@ int main(int argc, char** argv) {
                 sibling_compiled.insert(d_path);
             }
         }
-        mod_final_cp[mp] = final_cp;
-        mod_sibling_deps[mp] = std::vector<std::string>(sibling_compiled.begin(), sibling_compiled.end());
+        {
+            std::lock_guard<std::mutex> lk(cp_mu);
+            mod_final_cp[mp] = final_cp;
+            mod_sibling_deps[mp] = std::vector<std::string>(sibling_compiled.begin(), sibling_compiled.end());
+        }
 
         // Built-in BuildConfig.java & AIDL fallback when Gradle generated sources don't exist yet (clean clones!)
         std::vector<std::string> eff_java_sources = m.java_sources;
@@ -1148,12 +1269,16 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Dynamically include any SQLDelight-generated .kt sources under build/generated/sqldelight
+        std::vector<std::string> sqld_kt = find_sqldelight_kt_sources(m.build_dir);
+
         bool has_prev = fs::exists(manifest_path) && fs::exists(classes_dir) && fs::exists(ic_dir);
         std::map<std::string, std::string> prev_manifest = has_prev ? spinel::load_manifest(manifest_path) : std::map<std::string, std::string>{};
 
         std::map<std::string, std::string> curr_manifest;
         curr_manifest["__CONFIG__"] = spinel::hash_vec_hex(final_cp) + ":" + spinel::hash_vec_hex(m.args);
         std::vector<std::string> all_srcs = m.sources;
+        all_srcs.insert(all_srcs.end(), sqld_kt.begin(), sqld_kt.end());
         all_srcs.insert(all_srcs.end(), eff_java_sources.begin(), eff_java_sources.end());
         std::sort(all_srcs.begin(), all_srcs.end());
         all_srcs.erase(std::unique(all_srcs.begin(), all_srcs.end()), all_srcs.end());
@@ -1176,7 +1301,7 @@ int main(int argc, char** argv) {
                 if (k == "__CONFIG__") continue;
                 if (!curr_manifest.count(k)) removed.push_back(k);
             }
-            if (modified.empty() && removed.empty()) { skipped_cnt++; continue; }
+            if (modified.empty() && removed.empty()) { skipped_cnt++; return 0; }
         }
 
         if (!require_worker()) return 1;
@@ -1192,6 +1317,7 @@ int main(int argc, char** argv) {
             cp_joined << final_cp[i];
         }
 
+        int per_mod_threads = std::max(1, host.backend_threads / std::max(1, wave_concurrency));
         long kt_ms = 0;
         if (has_kt_sources) {
             std::vector<std::string> req;
@@ -1219,7 +1345,7 @@ int main(int argc, char** argv) {
             req.push_back("ARG=-classpath");
             req.push_back("ARG=" + cp_joined.str());
             req.push_back("ARG=-Xuse-fast-jar-file-system");
-            req.push_back("ARG=-Xbackend-threads=" + std::to_string(host.backend_threads));
+            req.push_back("ARG=-Xbackend-threads=" + std::to_string(per_mod_threads));
             if (!has_xplugin && !m.pluginClasspath.empty()) {
                 std::set<std::string> sp;
                 std::ostringstream ps;
@@ -1234,8 +1360,8 @@ int main(int argc, char** argv) {
                 for (const auto& cs : m.common_sources) common_norm.insert(spinel::normalize_path_cmp(cs));
                 std::ostringstream fs_arg;
                 bool first = true;
-                std::string mod_common = m.dir + "/src/commonMain";
-                for (const auto& s : m.sources) {
+                for (const auto& s : all_srcs) {
+                    if (!spinel::ends_with_ci(s, ".kt")) continue;
                     if (!first) fs_arg << ",";
                     first = false;
                     bool is_common = !common_norm.empty()
@@ -1253,6 +1379,7 @@ int main(int argc, char** argv) {
             RpcResult bta = worker_rpc(port, "BTA_COMPILE", req);
             kt_ms = bta.worker_ms;
             if (bta.code != 0) {
+                std::lock_guard<std::mutex> lk(io_mu);
                 std::cerr << "[spinel] FAILED " << m.path << " (exit=" << bta.code << ", " << kt_ms << " ms)\n";
                 return bta.code;
             }
@@ -1272,6 +1399,7 @@ int main(int argc, char** argv) {
             RpcResult jr = worker_rpc(port, "JAVAC", jreq);
             jms = jr.worker_ms;
             if (jr.code != 0) {
+                std::lock_guard<std::mutex> lk(io_mu);
                 std::cerr << "[spinel] FAILED javac " << m.path << " (exit=" << jr.code << ", " << jms << " ms)\n";
                 return jr.code;
             }
@@ -1279,13 +1407,69 @@ int main(int argc, char** argv) {
 
         spinel::save_manifest(manifest_path, curr_manifest);
         compiled_cnt++;
-        std::cout << "  [OK] " << m.path << " (" << (config_changed ? "CLEAN" : ("INC " + std::to_string(modified.size()) + " mod"))
-                  << ") in " << (kt_ms + jms) << " ms\n";
+        {
+            std::lock_guard<std::mutex> lk(io_mu);
+            std::cout << "  [OK] " << m.path << " (" << (config_changed ? "CLEAN" : ("INC " + std::to_string(modified.size()) + " mod"))
+                      << ") in " << (kt_ms + jms) << " ms\n";
+        }
+        return 0;
+    };
+
+    for (const auto& wave : waves) {
+        // Run targeted codegen checks sequentially per wave (0 ms unless .sq or moko-resources changed)
+        // so Gradle codegen invocations never collide.
+        for (const auto& mp : wave) {
+            const Module& m = mods.at(mp);
+            fs::path mod_out = out_dir / m.safe;
+            fs::create_directories(mod_out);
+            spinel::sync_targeted_codegen(proj_root, m.path, m.dir, m.build_dir, variant, mod_out,
+                                          m.sqldelight_tasks, m.sqldelight_dirs, resolved_extract_props);
+        }
+
+        if (wave.size() <= 1 || max_parallel <= 1) {
+            for (const auto& mp : wave) {
+                int rc = compile_one(mp, 1);
+                if (rc != 0) return rc;
+            }
+        } else {
+            // Run very large modules (>400 sources) solo so they get full worker heap headroom
+            std::vector<std::string> small_mods, large_mods;
+            for (const auto& mp : wave) {
+                const Module& m = mods.at(mp);
+                if (m.sources.size() + m.java_sources.size() > 400) large_mods.push_back(mp);
+                else small_mods.push_back(mp);
+            }
+            int wave_conc = std::min(max_parallel, static_cast<int>(small_mods.size()));
+            for (size_t start = 0; start < small_mods.size(); start += static_cast<size_t>(std::max(1, wave_conc))) {
+                size_t end = std::min(small_mods.size(), start + static_cast<size_t>(std::max(1, wave_conc)));
+                int batch_conc = static_cast<int>(end - start);
+                if (batch_conc == 1) {
+                    int rc = compile_one(small_mods[start], 1);
+                    if (rc != 0) return rc;
+                } else {
+                    std::vector<std::future<int>> futs;
+                    futs.reserve(static_cast<size_t>(batch_conc));
+                    for (size_t i = start; i < end; ++i) {
+                        futs.push_back(std::async(std::launch::async, compile_one, small_mods[i], batch_conc));
+                    }
+                    int first_err = 0;
+                    for (auto& f : futs) {
+                        int rc = f.get();
+                        if (rc != 0 && first_err == 0) first_err = rc;
+                    }
+                    if (first_err != 0) return first_err;
+                }
+            }
+            for (const auto& mp : large_mods) {
+                int rc = compile_one(mp, 1);
+                if (rc != 0) return rc;
+            }
+        }
     }
 
     auto compile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - t_total0).count();
-    std::cout << "[spinel] COMPILE: " << compiled_cnt << " compiled, " << skipped_cnt
+    std::cout << "[spinel] COMPILE: " << compiled_cnt.load() << " compiled, " << skipped_cnt.load()
               << " up-to-date in " << compile_ms << " ms\n";
 
     // Phase 2: Two-tier incremental D8 (per-class app-dex + cached deps-dex) + dynamic APK packaging
@@ -1420,9 +1604,38 @@ int main(int argc, char** argv) {
                 fs::create_directories(dex_cache_dir);
                 fs::create_directories(deps_dex_dir);
                 std::vector<fs::path> dep_dex_zips;
+                // Dynamic DEX classpath: prefer resolved runtime artifacts
+                // (full AARs) over compile "-api.jar" stubs, then append any
+                // compile-only entries not already represented.
+                std::vector<std::string> dex_cp;
+                std::set<std::string> dex_seen, dex_keys;
+                auto add_dex_entry = [&](const std::string& entry) {
+                    std::string mapped = entry;
+                    if (spinel::ends_with_ci(mapped, ".aar") && fs::is_regular_file(mapped)) {
+                        fs::path aar_cache = default_cache_root() / "aar-cache";
+                        fs::create_directories(aar_cache);
+                        std::string akey = spinel::hash_str_hex(mapped + "|" + file_stat_sig(fs::path(mapped)));
+                        fs::path unpacked = aar_cache / (akey + ".jar");
+                        if (!fs::is_regular_file(unpacked) && require_worker()) {
+                            worker_rpc(port, "UNPACK_AAR", {"AAR=" + mapped, "OUT=" + unpacked.string()}, true);
+                        }
+                        if (!fs::is_regular_file(unpacked)) return;
+                        mapped = unpacked.string();
+                    }
+                    std::string key = artifact_key(mapped);
+                    if (key != "android" && key != "core-lambda-stubs" && key != "R" &&
+                        dex_seen.insert(mapped).second && dex_keys.insert(key).second && fs::exists(mapped)) {
+                        dex_cp.push_back(mapped);
+                    }
+                };
+                for (const auto& entry : mods.at(dex_module).runtime_classpath) add_dex_entry(entry);
+                for (const auto& entry : mod_final_cp[dex_module]) add_dex_entry(entry);
                 int cache_hits = 0, cache_misses = 0;
                 long predex_ms = 0;
-                for (const auto& cp_entry : mod_final_cp[dex_module]) {
+                const size_t total_dex_cp = dex_cp.size();
+                size_t cp_idx = 0;
+                for (const auto& cp_entry : dex_cp) {
+                    cp_idx++;
                     fs::path p(cp_entry);
                     if (!fs::exists(p)) continue;
                     if (fs::is_regular_file(p) && p.extension() == ".jar") {
@@ -1445,9 +1658,6 @@ int main(int argc, char** argv) {
                                 "PROG=" + p.string()
                             };
                             if (!android_jar.empty()) jreq.push_back("LIB=" + android_jar);
-                            for (const auto& c : mod_final_cp[dex_module]) {
-                                if (c != cp_entry) jreq.push_back("CP=" + c);
-                            }
                             RpcResult jr = worker_rpc(port, "D8", jreq);
                             predex_ms += jr.worker_ms;
                             if (jr.code != 0) {
@@ -1461,6 +1671,10 @@ int main(int argc, char** argv) {
                                 fs::rename(tmp_zip, cached_zip, ec);
                                 dep_dex_zips.push_back(cached_zip);
                                 cache_misses++;
+                            }
+                            if ((cache_misses % 25) == 0 || cp_idx == total_dex_cp) {
+                                std::cout << "[spinel] PRE-DEX progress " << cp_idx << "/" << total_dex_cp
+                                          << " (hits=" << cache_hits << ", misses=" << cache_misses << ")\n" << std::flush;
                             }
                         }
                     } else if (fs::is_directory(p)) {
@@ -1547,11 +1761,38 @@ int main(int argc, char** argv) {
             }
             if (so_dirs.empty() && !use_ndk) discover_native_libs(am.build_dir, variant, abi, so_dirs);
             if (abi.empty()) abi = "arm64-v8a";
-            if ((so_dirs.empty() || use_ndk) && !am.cmake_path.empty()) {
-                auto nr = spinel::run_incremental_ndk(sdk_dir, am.cmake_path, abi, min_sdk, out_dir / am.safe);
-                if (nr.ok) {
-                    so_dirs.push_back(nr.so_dir);
-                    ndk_changed = nr.changed;
+            // Dynamic native dependency scan: collect CMake projects from the
+            // APK module and all transitive module deps (e.g. :chimahon), and
+            // rebuild when native sources are newer than cached .so files.
+            std::set<std::string> apk_mods;
+            collect_transitive_deps(dex_module, mods, apk_mods);
+            std::map<std::string, std::string> cmake_owners;
+            for (const auto& mp : apk_mods) {
+                auto mit = mods.find(mp);
+                if (mit == mods.end() || mit->second.cmake_path.empty()) continue;
+                cmake_owners[mit->second.cmake_path] = mit->second.safe;
+            }
+            bool native_dirty = use_ndk;
+            for (const auto& [cf, _safe] : cmake_owners) {
+                if (native_sources_newer(cf, so_dirs)) { native_dirty = true; break; }
+            }
+            if (native_dirty && !cmake_owners.empty()) {
+                std::vector<std::string> fresh_so_dirs;
+                for (const auto& [cf, safe] : cmake_owners) {
+                    auto nr = spinel::run_incremental_ndk(sdk_dir, cf, abi, min_sdk, out_dir / safe);
+                    if (nr.ok) {
+                        ndk_changed = ndk_changed || nr.changed;
+                        if (nr.changed) fresh_so_dirs.push_back(nr.so_dir);
+                    }
+                }
+                if (!fresh_so_dirs.empty()) {
+                    // PACKAGE_APK keeps the first SO_DIR entry per library, so
+                    // freshly built .so must precede cached merged_native_libs.
+                    std::vector<std::string> combined = fresh_so_dirs;
+                    for (const auto& sd : so_dirs) {
+                        if (std::find(combined.begin(), combined.end(), sd) == combined.end()) combined.push_back(sd);
+                    }
+                    so_dirs = std::move(combined);
                 }
             }
             if (assets_dirs.empty()) {
@@ -1582,6 +1823,20 @@ int main(int argc, char** argv) {
                                 need_package = true;
                                 break;
                             }
+                        }
+                        if (need_package) break;
+                    }
+                    if (!need_package) {
+                        for (const auto& sd : so_dirs) {
+                            if (!fs::is_directory(sd)) continue;
+                            for (const auto& e : fs::directory_iterator(sd, ec)) {
+                                if (e.is_regular_file() && e.path().extension() == ".so" &&
+                                    fs::last_write_time(e.path(), ec) > apk_time) {
+                                    need_package = true;
+                                    break;
+                                }
+                            }
+                            if (need_package) break;
                         }
                     }
                 }
@@ -1997,9 +2252,9 @@ int main(int argc, char** argv) {
         }
 
         std::vector<std::string> req = {
-            "DIST=" + dist_dir.string(),
-            "ZIP=" + zip_out.string()
+            "DIST=" + dist_dir.string()
         };
+        if (!no_zip) req.push_back("ZIP=" + zip_out.string());
         if (strip_natives) req.push_back("STRIP_SQLITE=1");
 #ifdef _WIN32
         req.push_back("KEEP_OS=Windows");
@@ -2008,12 +2263,15 @@ int main(int argc, char** argv) {
 #else
         req.push_back("KEEP_OS=Linux");
 #endif
-        fs::path self_cls = out_dir / pm.safe / "classes";
-        if (fs::is_directory(self_cls)) req.push_back("CLASSES=" + self_cls.string());
-        for (const auto& d : pm.deps) {
-            if (mods.count(d)) {
-                fs::path dc = out_dir / mods.at(d).safe / "classes";
-                if (fs::is_directory(dc)) req.push_back("CLASSES=" + dc.string());
+        bool need_app_jar = force_repackage || compiled_cnt.load() > 0 || !fs::is_regular_file(dist_dir / "lib" / "app-classes.jar");
+        if (need_app_jar) {
+            fs::path self_cls = out_dir / pm.safe / "classes";
+            if (fs::is_directory(self_cls)) req.push_back("CLASSES=" + self_cls.string());
+            for (const auto& d : pm.deps) {
+                if (mods.count(d)) {
+                    fs::path dc = out_dir / mods.at(d).safe / "classes";
+                    if (fs::is_directory(dc)) req.push_back("CLASSES=" + dc.string());
+                }
             }
         }
         const auto& cp_src = !pm.runtime_classpath.empty() ? pm.runtime_classpath : mod_final_cp[target];
@@ -2021,7 +2279,7 @@ int main(int argc, char** argv) {
             if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar")) req.push_back("JAR=" + e);
         }
         RpcResult pr = worker_rpc(port, "PACKAGE_DESKTOP", req);
-        std::cout << "[spinel] PACKAGE_DESKTOP (" << zip_out.string() << ") " << pr.header_line << "\n";
+        std::cout << "[spinel] PACKAGE_DESKTOP (" << (no_zip ? dist_dir.string() : zip_out.string()) << ") " << pr.header_line << "\n";
 #ifdef _WIN32
         WSACleanup();
 #endif

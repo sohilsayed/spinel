@@ -41,7 +41,12 @@ gradle.projectsEvaluated {
                     "compileKotlin"
                 ).firstNotNullOfOrNull { name -> p.tasks.findByName(name) }
 
-                val javaTask = p.tasks.findByName("compileJava")
+                val javaTask = listOf(
+                    "compileJvmMainJava",
+                    "compileDesktopMainJava",
+                    "compileDebugJavaWithJavac",
+                    "compileJava"
+                ).firstNotNullOfOrNull { name -> p.tasks.findByName(name) }
                 val compileTask = kotlinTask ?: javaTask ?: return@doLast
                 val cls = compileTask.javaClass
 
@@ -56,6 +61,54 @@ gradle.projectsEvaluated {
                     fc.files.filter { it.isFile && (it.name.endsWith(".kt") || it.name.endsWith(".java")) }
                         .forEach { sources.add(it.absolutePath) }
                 } catch (_: Throwable) {}
+                // Also capture companion Java sources (e.g., KMP jvmMain/java with withJava())
+                if (javaTask != null && javaTask !== compileTask) {
+                    try {
+                        val fc = javaTask.javaClass.getMethod("getSource").invoke(javaTask) as org.gradle.api.file.FileCollection
+                        fc.files.filter { it.isFile && it.name.endsWith(".java") }
+                            .forEach { sources.add(it.absolutePath) }
+                    } catch (_: Throwable) {}
+                }
+
+                // Discover SQLDelight codegen tasks & .sq schema directories for targeted codegen sync
+                val sqldelightTasks = mutableListOf<String>()
+                val sqldelightDirs = mutableSetOf<String>()
+                for (tName in p.tasks.names) {
+                    if (tName.startsWith("generate") && tName.endsWith("Interface") &&
+                        (tName.contains("Database") || tName.contains("SqlDelight")) &&
+                        !tName.contains("Test") && !tName.contains("Release")
+                    ) {
+                        val st = p.tasks.findByName(tName) ?: continue
+                        sqldelightTasks.add(st.path)
+                        try {
+                            val sfMethod = st.javaClass.methods.firstOrNull {
+                                (it.name == "getSourceFolders" || it.name == "getSourceFiles") && it.parameterCount == 0
+                            }
+                            val sf = sfMethod?.invoke(st)
+                            if (sf is org.gradle.api.file.FileCollection) {
+                                sf.files.forEach { f ->
+                                    val dir = if (f.isDirectory) f else f.parentFile
+                                    if (dir != null && dir.isDirectory) sqldelightDirs.add(dir.absolutePath)
+                                }
+                            } else if (sf is Iterable<*>) {
+                                sf.forEach { item ->
+                                    if (item is File && item.isDirectory) sqldelightDirs.add(item.absolutePath)
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                        if (sqldelightDirs.isEmpty()) {
+                            try {
+                                st.inputs.files.files.forEach { f ->
+                                    if (f.isFile && (f.name.endsWith(".sq") || f.name.endsWith(".sqm"))) {
+                                        f.parentFile?.let { d -> sqldelightDirs.add(d.absolutePath) }
+                                    } else if (f.isDirectory && f.name.contains("sqldelight", ignoreCase = true)) {
+                                        sqldelightDirs.add(f.absolutePath)
+                                    }
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
 
                 val commonSources = mutableSetOf<String>()
                 try {
@@ -233,6 +286,23 @@ gradle.projectsEvaluated {
                     }
                 }
 
+                // Android runtime classpath (dynamic DEX dependency scan):
+                // compileClasspath omits runtime-only transitive artifacts (e.g.
+                // androidx.tracing:tracing), so capture the resolved runtime
+                // classpath for APK DEX packaging as well.
+                if (runtimeCp.isEmpty() && p.plugins.hasPlugin("com.android.application")) {
+                    for (rcfgName in listOf("debugRuntimeClasspath", "runtimeClasspath")) {
+                        val rcfg = p.configurations.findByName(rcfgName) ?: continue
+                        if (!rcfg.isCanBeResolved) continue
+                        try {
+                            rcfg.incoming.artifactView { isLenient = true }.files.forEach { f ->
+                                if (f.exists() && !runtimeCp.contains(f.absolutePath)) runtimeCp.add(f.absolutePath)
+                            }
+                        } catch (_: Throwable) {}
+                        if (runtimeCp.isNotEmpty()) break
+                    }
+                }
+
                 // Unit test metadata (for `spinel test` / testDebugUnitTest)
                 val testTask = listOf(
                     "compileDebugUnitTestKotlin",
@@ -328,6 +398,8 @@ gradle.projectsEvaluated {
                     append("\"assetsDirs\":").append(jsonArray(assetsDirs)).append(",")
                     append("\"aidlDirs\":").append(jsonArray(aidlDirs)).append(",")
                     append("\"cmakePath\":").append(jsonEscape(cmakePath)).append(",")
+                    append("\"sqldelightTasks\":").append(jsonArray(sqldelightTasks.distinct().sorted())).append(",")
+                    append("\"sqldelightDirs\":").append(jsonArray(sqldelightDirs.sorted())).append(",")
                     append("\"deps\":").append(jsonArray(depModules.sorted())).append(",")
                     append("\"sources\":").append(jsonArray(sources.sorted())).append(",")
                     append("\"commonSources\":").append(jsonArray(commonSources.sorted())).append(",")
@@ -356,7 +428,9 @@ gradle.projectsEvaluated {
                 .map { File(rootDir, it) }.filter { it.isFile }.forEach { buildFiles.add(it.absolutePath) }
             File(rootDir, "gradle").walkTopDown().filter { it.isFile && (it.name.endsWith(".toml") || it.name.endsWith(".properties")) }
                 .forEach { buildFiles.add(it.absolutePath) }
-            File(rootDir, "buildSrc").walkTopDown().filter { it.isFile && (it.name.endsWith(".kt") || it.name.endsWith(".kts")) }
+            File(rootDir, "buildSrc").walkTopDown()
+                .onEnter { it.name != "build" && it.name != ".gradle" }
+                .filter { it.isFile && (it.name.endsWith(".kt") || it.name.endsWith(".kts")) }
                 .forEach { buildFiles.add(it.absolutePath) }
             for (p in rootProj.subprojects) {
                 val bf = File(p.projectDir, "build.gradle.kts")

@@ -38,6 +38,52 @@ inline fs::path find_bundled_file(const fs::path& exe_dir, const std::string& re
     return {};
 }
 
+inline fs::path extract_props_file(const fs::path& graph_out, bool desktop_hint) {
+    return graph_out.parent_path() / (desktop_hint ? "extract-desktop.props" : "extract.props");
+}
+
+inline bool has_desktop_prop(const std::vector<std::string>& props) {
+    for (const auto& p : props) {
+        std::string lo = p;
+        for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lo.find("desktop") != std::string::npos) return true;
+    }
+    return false;
+}
+
+inline std::vector<std::string> resolve_extract_props(
+    const fs::path& proj_root,
+    const fs::path& graph_out,
+    const std::string& target_module,
+    const std::vector<std::string>& explicit_props
+) {
+    if (!explicit_props.empty()) return explicit_props;
+    bool is_desktop_target = target_module.rfind(":desktop", 0) == 0;
+    fs::path pf = extract_props_file(graph_out, is_desktop_target);
+    std::vector<std::string> saved;
+    if (fs::is_regular_file(pf)) {
+        std::ifstream ifs(pf);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+            if (!line.empty()) saved.push_back(line);
+        }
+    }
+    if (is_desktop_target && !has_desktop_prop(saved) && !proj_root.empty()) {
+        fs::path settings = proj_root / "settings.gradle.kts";
+        if (fs::is_regular_file(settings)) {
+            std::ifstream sf(settings);
+            std::ostringstream ss;
+            ss << sf.rdbuf();
+            std::string txt = ss.str();
+            if (txt.find("chimahon.desktop") != std::string::npos) {
+                saved.push_back("-Pchimahon.desktop=true");
+            }
+        }
+    }
+    return saved;
+}
+
 inline int auto_extract_graph(
     const fs::path& proj_root,
     const fs::path& exe_dir,
@@ -59,9 +105,19 @@ inline int auto_extract_graph(
         return 1;
     }
 
-    std::cout << "[spinel] Extracting build-graph.json from " << proj_root.string() << "...\n";
+    std::cout << "[spinel] Extracting build-graph.json from " << proj_root.string();
+    if (!extra_gradle_props.empty()) {
+        std::cout << " (";
+        for (size_t i = 0; i < extra_gradle_props.size(); ++i) {
+            if (i) std::cout << " ";
+            std::cout << extra_gradle_props[i];
+        }
+        std::cout << ")";
+    }
+    std::cout << "...\n";
     std::vector<std::string> args = {
         "--project-dir", proj_root.string(),
+        "--no-daemon",
         "--no-configuration-cache",
         "--init-script", extractor.string(),
         "-Dspinel.graphOut=" + graph_out.string()
@@ -76,6 +132,13 @@ inline int auto_extract_graph(
     if (rc != 0) {
         std::cerr << "[spinel] ERROR: exportSpinelGraph failed (exit=" << rc << ", " << ms << " ms)\n";
         return rc;
+    }
+    if (!extra_gradle_props.empty()) {
+        std::error_code ec;
+        fs::create_directories(graph_out.parent_path(), ec);
+        fs::path pf = extract_props_file(graph_out, has_desktop_prop(extra_gradle_props));
+        std::ofstream ofs(pf);
+        for (const auto& p : extra_gradle_props) ofs << p << "\n";
     }
     std::cout << "[spinel] Graph extracted in " << ms << " ms -> " << graph_out.string() << "\n";
     return 0;
@@ -493,14 +556,18 @@ inline std::vector<std::string> run_incremental_aidl(
     return gen_files;
 }
 
-// Targeted codegen sync: only invokes a single Gradle codegen task when .sq (SQLDelight) or
-// moko-resources files actually changed since the last build (0 ms on normal .kt/.java/.cpp edits).
+// Targeted codegen sync: only invokes Gradle codegen tasks when .sq (SQLDelight) or
+// moko-resources files actually changed (or generated SQLDelight output is missing).
 inline void sync_targeted_codegen(
     const fs::path& proj_root,
     const std::string& mod_path,
     const std::string& mod_dir,
+    const std::string& build_dir,
     const std::string& variant,
-    const fs::path& mod_out
+    const fs::path& mod_out,
+    const std::vector<std::string>& sqldelight_tasks,
+    const std::vector<std::string>& sqldelight_dirs,
+    const std::vector<std::string>& extra_gradle_props
 ) {
     if (proj_root.empty()) return;
 #ifdef _WIN32
@@ -517,18 +584,52 @@ inline void sync_targeted_codegen(
     bool sq_changed = false;
     bool mr_changed = false;
 
-    for (const auto& sub : {"src/main/sqldelight", "src/main/sqldelightanime"}) {
-        fs::path d = fs::path(mod_dir) / sub;
-        if (!fs::is_directory(d)) continue;
+    std::vector<fs::path> sq_scan_dirs;
+    for (const auto& d : sqldelight_dirs) {
+        if (!d.empty() && fs::is_directory(d)) sq_scan_dirs.push_back(d);
+    }
+    if (sq_scan_dirs.empty()) {
+        for (const auto& sub : {"src/main/sqldelight", "src/main/sqldelightanime", "src/commonMain/sqldelight"}) {
+            fs::path d = fs::path(mod_dir) / sub;
+            if (fs::is_directory(d)) sq_scan_dirs.push_back(d);
+        }
+    }
+
+    int sq_file_count = 0;
+    for (const auto& d : sq_scan_dirs) {
         for (const auto& e : fs::recursive_directory_iterator(d)) {
             if (e.is_regular_file() && (e.path().extension() == ".sq" || e.path().extension() == ".sqm")) {
+                sq_file_count++;
                 std::string p = e.path().string();
                 auto it = prev.find(p);
                 std::string h = fast_hash_file(p, it == prev.end() ? "" : it->second);
                 curr[p] = h;
-                if (it != prev.end() && entry_content_hash(it->second) != entry_content_hash(h)) sq_changed = true;
+                if (!prev.empty() && (it == prev.end() || entry_content_hash(it->second) != entry_content_hash(h))) {
+                    sq_changed = true;
+                }
             }
         }
+    }
+    if (!prev.empty()) {
+        for (const auto& [k, _] : prev) {
+            if ((ends_with_ci(k, ".sq") || ends_with_ci(k, ".sqm")) && !curr.count(k)) {
+                sq_changed = true;
+                break;
+            }
+        }
+    }
+    if (!sq_changed && !sqldelight_tasks.empty() && !build_dir.empty()) {
+        fs::path sq_out = fs::path(build_dir) / "generated" / "sqldelight";
+        bool has_generated_kt = false;
+        if (fs::is_directory(sq_out)) {
+            for (const auto& e : fs::recursive_directory_iterator(sq_out)) {
+                if (e.is_regular_file() && e.path().extension() == ".kt") {
+                    has_generated_kt = true;
+                    break;
+                }
+            }
+        }
+        if (!has_generated_kt) sq_changed = true;
     }
 
     fs::path mr_dir = fs::path(mod_dir) / "src" / "commonMain" / "moko-resources";
@@ -544,18 +645,29 @@ inline void sync_targeted_codegen(
         }
     }
 
-    if (curr.empty()) return;
+    if (curr.empty() && !sq_changed) return;
     if (sq_changed) {
-        std::string cap_var = variant;
-        if (!cap_var.empty()) cap_var[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(cap_var[0])));
-        std::string task = mod_path + ":generate" + cap_var + "DatabaseInterface";
-        std::cout << "[spinel] .sq schema changed -> running targeted " << task << "...\n";
-        run_process(gradlew.string(), {"--project-dir", proj_root.string(), task}, false);
+        std::vector<std::string> tasks = sqldelight_tasks;
+        if (tasks.empty() && sq_file_count > 0) {
+            std::string cap_var = variant;
+            if (!cap_var.empty()) cap_var[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(cap_var[0])));
+            tasks.push_back(mod_path + ":generate" + cap_var + "DatabaseInterface");
+        }
+        if (!tasks.empty()) {
+            std::vector<std::string> gargs = {"--project-dir", proj_root.string(), "--no-daemon"};
+            for (const auto& prop : extra_gradle_props) gargs.push_back(prop);
+            for (const auto& t : tasks) gargs.push_back(t);
+            std::cout << "[spinel] .sq schema changed/missing -> running targeted SQLDelight codegen for " << mod_path << "...\n";
+            run_process(gradlew.string(), gargs, false);
+        }
     }
     if (mr_changed) {
+        std::vector<std::string> gargs = {"--project-dir", proj_root.string(), "--no-daemon"};
+        for (const auto& prop : extra_gradle_props) gargs.push_back(prop);
         std::string task = mod_path + ":generateMRcommonMain";
+        gargs.push_back(task);
         std::cout << "[spinel] moko-resources changed -> running targeted " << task << "...\n";
-        run_process(gradlew.string(), {"--project-dir", proj_root.string(), task}, false);
+        run_process(gradlew.string(), gargs, false);
     }
     if (prev.empty() || sq_changed || mr_changed) {
         save_manifest(man_path, curr);
