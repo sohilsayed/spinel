@@ -2279,9 +2279,11 @@ int main(int argc, char** argv) {
         auto is_sibling_build_jar = [&](const std::string& p) {
             if (!spinel::ends_with_ci(p, ".jar")) return false;
             for (const auto& [d_dir, d_path] : dir_to_mod) {
-                if (spinel::path_starts_with_dir(p, d_dir)) return true;
                 const auto& dm = mods.at(d_path);
-                if (!dm.build_dir.empty() && spinel::path_starts_with_dir(p, dm.build_dir)) return true;
+                if (!dm.build_dir.empty()) {
+                    fs::path libs_dir = fs::path(dm.build_dir) / "libs";
+                    if (spinel::path_starts_with_dir(p, libs_dir.string())) return true;
+                }
             }
             return false;
         };
@@ -2393,9 +2395,11 @@ int main(int argc, char** argv) {
         auto is_sibling_jar = [&](const std::string& p) {
             if (!spinel::ends_with_ci(p, ".jar")) return false;
             for (const auto& [d_dir, d_path] : dir_to_mod) {
-                if (spinel::path_starts_with_dir(p, d_dir)) return true;
                 const auto& dm = mods.at(d_path);
-                if (!dm.build_dir.empty() && spinel::path_starts_with_dir(p, dm.build_dir)) return true;
+                if (!dm.build_dir.empty()) {
+                    fs::path libs_dir = fs::path(dm.build_dir) / "libs";
+                    if (spinel::path_starts_with_dir(p, libs_dir.string())) return true;
+                }
             }
             return false;
         };
