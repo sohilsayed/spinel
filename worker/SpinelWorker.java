@@ -207,12 +207,14 @@ public class SpinelWorker {
             List<Path> soDirs,
             String abi,
             List<Path> assetsDirs,
+            List<Path> javaResJars,
             Path outApk,
             boolean compressDex
     ) throws IOException {
         if (outApk.getParent() != null) Files.createDirectories(outApk.getParent());
         Set<String> written = new HashSet<>();
         try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(outApk), 1 << 20))) {
+            zos.setLevel(java.util.zip.Deflater.BEST_SPEED);
             // 1. Copy base resources (.ap_), preserving STORED entries (e.g., resources.arsc)
             try (ZipFile zf = new ZipFile(resAp.toFile())) {
                 Enumeration<? extends ZipEntry> entries = zf.entries();
@@ -296,6 +298,53 @@ public class SpinelWorker {
                             throw new UncheckedIOException(ex);
                         }
                     });
+                }
+            }
+
+            // 5. Add Java resources (META-INF/services/* merged, *.kotlin_builtins, okhttp publicsuffixes, etc.)
+            if (javaResJars != null && !javaResJars.isEmpty()) {
+                Map<String, LinkedHashSet<String>> mergedServices = new LinkedHashMap<>();
+                byte[] buf = new byte[65536];
+                for (Path jr : javaResJars) {
+                    if (jr == null || !Files.isRegularFile(jr)) continue;
+                    try (ZipFile zf = new ZipFile(jr.toFile())) {
+                        Enumeration<? extends ZipEntry> entries = zf.entries();
+                        while (entries.hasMoreElements()) {
+                            ZipEntry e = entries.nextElement();
+                            if (e.isDirectory()) continue;
+                            String name = e.getName();
+                            if (name.endsWith(".class") || name.endsWith(".dex") || name.equals("AndroidManifest.xml") ||
+                                name.equals("resources.arsc") || name.startsWith("res/") || name.startsWith("assets/") ||
+                                name.startsWith("lib/") || name.equals("META-INF/MANIFEST.MF") ||
+                                name.endsWith(".SF") || name.endsWith(".DSA") || name.endsWith(".RSA") || name.endsWith(".EC") ||
+                                name.startsWith("META-INF/versions/")) {
+                                continue;
+                            }
+                            if (name.startsWith("META-INF/services/")) {
+                                try (InputStream is = zf.getInputStream(e)) {
+                                    String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                                    LinkedHashSet<String> set = mergedServices.computeIfAbsent(name, k -> new LinkedHashSet<>());
+                                    for (String line : content.split("\\r?\\n")) {
+                                        String tr = line.trim();
+                                        if (!tr.isEmpty()) set.add(tr);
+                                    }
+                                }
+                            } else if (written.add(name)) {
+                                ZipEntry ne = new ZipEntry(name);
+                                ne.setMethod(ZipEntry.DEFLATED);
+                                zos.putNextEntry(ne);
+                                try (InputStream is = zf.getInputStream(e)) {
+                                    int r;
+                                    while ((r = is.read(buf)) > 0) zos.write(buf, 0, r);
+                                }
+                                zos.closeEntry();
+                            }
+                        }
+                    } catch (IOException ignored) {}
+                }
+                for (Map.Entry<String, LinkedHashSet<String>> se : mergedServices.entrySet()) {
+                    String body = String.join("\n", se.getValue()) + "\n";
+                    writeDeflatedEntry(zos, se.getKey(), body.getBytes(StandardCharsets.UTF_8), written);
                 }
             }
         }
@@ -612,6 +661,7 @@ public class SpinelWorker {
                             List<Path> dexDirs = new ArrayList<>();
                             List<Path> soDirs = new ArrayList<>();
                             List<Path> assetsDirs = new ArrayList<>();
+                            List<Path> javaResJars = new ArrayList<>();
                             for (String l : lines) {
                                 if (l.startsWith("RES=")) resAp = Paths.get(l.substring(4));
                                 else if (l.startsWith("DEX_DIR=")) dexDirs.add(Paths.get(l.substring(8)));
@@ -620,12 +670,13 @@ public class SpinelWorker {
                                 else if (l.equals("COMPRESS_DEX=1")) compressDex = true;
                                 else if (l.startsWith("SO_DIR=")) soDirs.add(Paths.get(l.substring(7)));
                                 else if (l.startsWith("ASSETS_DIR=")) assetsDirs.add(Paths.get(l.substring(11)));
+                                else if (l.startsWith("JAVA_RES_JAR=")) javaResJars.add(Paths.get(l.substring(13)));
                             }
                             if (resAp == null || outApk == null) {
                                 out.println("CODE=1 MS=0");
                                 out.println("LOG:PACKAGE_APK requires RES= and OUT=");
                             } else {
-                                packageApk(resAp, dexDirs, soDirs, abi, assetsDirs, outApk, compressDex);
+                                packageApk(resAp, dexDirs, soDirs, abi, assetsDirs, javaResJars, outApk, compressDex);
                                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                                 out.println("CODE=0 MS=" + ms);
                             }

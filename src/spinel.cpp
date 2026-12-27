@@ -1854,6 +1854,15 @@ int main(int argc, char** argv) {
 
             // 1. Diff .class files in app_classes and map each to one of 8 stable DEX buckets
             static constexpr int NUM_BUCKETS = 8;
+            bool app_dex_fast_ok = (compiled_cnt.load() == 0 && fs::is_regular_file(cls_manifest_path) &&
+                                    fs::is_regular_file(app_dex_dir / "b0" / "classes.dex"));
+            if (app_dex_fast_ok) {
+                for (int b = 0; b < NUM_BUCKETS; ++b) {
+                    fs::path bdir = app_dex_dir / ("b" + std::to_string(b));
+                    if (fs::is_directory(bdir)) apk_dex_dirs.push_back(bdir);
+                }
+                std::cout << "[spinel] D8 APP MERGE: up-to-date\n";
+            } else {
             auto bucket_for = [](const std::string& rel) -> int {
                 uint64_t h = spinel::fnv_bytes(14695981039346656037ULL, rel.data(), rel.size());
                 return static_cast<int>(h % NUM_BUCKETS);
@@ -1960,6 +1969,7 @@ int main(int argc, char** argv) {
             } else {
                 std::cout << "[spinel] D8 APP MERGE: up-to-date\n";
             }
+            } // end !app_dex_fast_ok
 
             // 3. Tier 1: Pre-dex third-party JARs & compiled sibling modules -> cached deps-dex/ (0 ms on warm edits!)
             bool do_predex = predex_deps || !no_predex_deps;
@@ -2225,6 +2235,32 @@ int main(int argc, char** argv) {
                 for (const auto& dd : apk_dex_dirs) preq.push_back("DEX_DIR=" + dd.string());
                 for (const auto& sd : so_dirs) preq.push_back("SO_DIR=" + sd);
                 for (const auto& ad : assets_dirs) preq.push_back("ASSETS_DIR=" + ad);
+
+                // Discover Java resources (META-INF/services/*, *.kotlin_builtins, etc.)
+                // Prefer AGP's merged_java_res/<variant>/.../out; fall back to dependency JARs on clean clones.
+                std::vector<std::string> java_res_jars;
+                {
+                    std::error_code ec;
+                    fs::path mjr = fs::path(am.build_dir) / "intermediates" / "merged_java_res" / variant;
+                    if (fs::is_directory(mjr, ec)) {
+                        for (const auto& e : fs::recursive_directory_iterator(mjr, ec)) {
+                            if (e.is_regular_file(ec) && (e.path().filename() == "out" || e.path().extension() == ".jar")) {
+                                java_res_jars.push_back(e.path().string());
+                            }
+                        }
+                    }
+                    if (java_res_jars.empty()) {
+                        std::set<std::string> jr_seen;
+                        auto add_jr = [&](const std::string& p) {
+                            if (spinel::ends_with_ci(p, ".jar") && fs::is_regular_file(p, ec) && jr_seen.insert(p).second) {
+                                java_res_jars.push_back(p);
+                            }
+                        };
+                        for (const auto& e : am.runtime_classpath) add_jr(e);
+                        for (const auto& e : mod_final_cp[dex_module]) add_jr(e);
+                    }
+                }
+                for (const auto& jr : java_res_jars) preq.push_back("JAVA_RES_JAR=" + jr);
 
                 RpcResult pr = worker_rpc(port, "PACKAGE_APK", preq);
                 std::cout << "[spinel] PACKAGE_APK exit=" << pr.code << " in " << pr.worker_ms << " ms\n";
