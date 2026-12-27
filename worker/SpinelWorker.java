@@ -827,34 +827,60 @@ public class SpinelWorker {
                             } else {
                                 Path libDir = distDir.resolve("lib");
                                 Files.createDirectories(libDir);
-                                // Pack compiled classes dirs into app-classes.jar (BEST_SPEED for fast local packaging)
+                                // Pack compiled classes + resource dirs into app-classes.jar atomically (BEST_SPEED)
                                 if (!classDirs.isEmpty()) {
                                     Path appJar = libDir.resolve("app-classes.jar");
+                                    Path appJarTmp = libDir.resolve("app-classes.jar.tmp");
                                     Set<String> seen = new HashSet<>();
-                                    try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(appJar), 1 << 20))) {
-                                        zos.setLevel(Deflater.BEST_SPEED);
-                                        for (Path cd : classDirs) {
-                                            if (!Files.isDirectory(cd)) continue;
-                                            try (var stream = Files.walk(cd)) {
-                                                stream.filter(Files::isRegularFile).forEach(f -> {
-                                                    try {
-                                                        String rel = cd.relativize(f).toString().replace('\\', '/');
-                                                        if (!seen.add(rel)) return;
-                                                        zos.putNextEntry(new ZipEntry(rel));
-                                                        zos.write(Files.readAllBytes(f));
-                                                        zos.closeEntry();
-                                                    } catch (IOException ex) {
-                                                        throw new UncheckedIOException(ex);
-                                                    }
-                                                });
+                                    Map<String, LinkedHashSet<String>> services = new LinkedHashMap<>();
+                                    try {
+                                        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(appJarTmp), 1 << 20))) {
+                                            zos.setLevel(Deflater.BEST_SPEED);
+                                            for (Path cd : classDirs) {
+                                                if (!Files.isDirectory(cd)) continue;
+                                                try (var stream = Files.walk(cd)) {
+                                                    stream.filter(Files::isRegularFile).forEach(f -> {
+                                                        try {
+                                                            String rel = cd.relativize(f).toString().replace('\\', '/');
+                                                            if (rel.startsWith("META-INF/services/") && !rel.endsWith("/")) {
+                                                                LinkedHashSet<String> linesSet = services.computeIfAbsent(rel, k -> new LinkedHashSet<>());
+                                                                for (String sl : Files.readAllLines(f)) {
+                                                                    String trimmed = sl.trim();
+                                                                    if (!trimmed.isEmpty() && !trimmed.startsWith("#")) linesSet.add(trimmed);
+                                                                }
+                                                                return;
+                                                            }
+                                                            if (!seen.add(rel)) return;
+                                                            zos.putNextEntry(new ZipEntry(rel));
+                                                            zos.write(Files.readAllBytes(f));
+                                                            zos.closeEntry();
+                                                        } catch (IOException ex) {
+                                                            throw new UncheckedIOException(ex);
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                            for (var se : services.entrySet()) {
+                                                zos.putNextEntry(new ZipEntry(se.getKey()));
+                                                StringBuilder sb = new StringBuilder();
+                                                for (String impl : se.getValue()) sb.append(impl).append('\n');
+                                                zos.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                                                zos.closeEntry();
                                             }
                                         }
+                                        Files.move(appJarTmp, appJar, StandardCopyOption.REPLACE_EXISTING);
+                                    } catch (Throwable ex) {
+                                        Files.deleteIfExists(appJarTmp);
+                                        throw ex;
                                     }
                                 }
                                 int copied = 0;
+                                Set<String> expectedJars = new HashSet<>();
+                                expectedJars.add("app-classes.jar");
                                 for (Path j : jars) {
                                     if (!Files.isRegularFile(j)) continue;
                                     String fn = j.getFileName().toString();
+                                    expectedJars.add(fn);
                                     Path dst = libDir.resolve(fn);
                                     if (stripSqlite && fn.startsWith("sqlite-jdbc") && fn.endsWith(".jar")) {
                                         if (!Files.isRegularFile(dst) || Files.getLastModifiedTime(dst).compareTo(Files.getLastModifiedTime(j)) < 0) {
@@ -869,8 +895,24 @@ public class SpinelWorker {
                                         }
                                     }
                                 }
+                                // Remove stale/shadowed JARs from dist/lib that are no longer on runtimeClasspath
+                                try (var libStream = Files.list(libDir)) {
+                                    libStream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".jar"))
+                                        .forEach(p -> {
+                                            if (!expectedJars.contains(p.getFileName().toString())) {
+                                                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                                            }
+                                        });
+                                }
                                 if (outZip != null) {
-                                    zipDirectory(distDir, outZip);
+                                    Path outZipTmp = outZip.resolveSibling(outZip.getFileName().toString() + ".tmp");
+                                    try {
+                                        zipDirectory(distDir, outZipTmp);
+                                        Files.move(outZipTmp, outZip, StandardCopyOption.REPLACE_EXISTING);
+                                    } catch (Throwable ex) {
+                                        Files.deleteIfExists(outZipTmp);
+                                        throw ex;
+                                    }
                                 }
                                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                                 out.println("CODE=0 MS=" + ms + " JARS=" + copied);

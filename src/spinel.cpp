@@ -2263,20 +2263,71 @@ int main(int argc, char** argv) {
 #else
         req.push_back("KEEP_OS=Linux");
 #endif
+        auto collect_transitive_mods = [&](const std::string& root_mod) {
+            std::vector<std::string> order;
+            std::set<std::string> vis;
+            std::vector<std::string> stack = {root_mod};
+            while (!stack.empty()) {
+                std::string cur = stack.back();
+                stack.pop_back();
+                if (!vis.insert(cur).second || !mods.count(cur)) continue;
+                order.push_back(cur);
+                for (const auto& d : mods.at(cur).deps) stack.push_back(d);
+            }
+            return order;
+        };
+        auto is_sibling_build_jar = [&](const std::string& p) {
+            if (!spinel::ends_with_ci(p, ".jar")) return false;
+            for (const auto& [d_dir, d_path] : dir_to_mod) {
+                if (spinel::path_starts_with_dir(p, d_dir)) return true;
+                const auto& dm = mods.at(d_path);
+                if (!dm.build_dir.empty() && spinel::path_starts_with_dir(p, dm.build_dir)) return true;
+            }
+            return false;
+        };
+
+        auto pkg_mods = collect_transitive_mods(target);
+        const auto& cp_src = !pm.runtime_classpath.empty() ? pm.runtime_classpath : mod_final_cp[target];
+
         bool need_app_jar = force_repackage || compiled_cnt.load() > 0 || !fs::is_regular_file(dist_dir / "lib" / "app-classes.jar");
         if (need_app_jar) {
-            fs::path self_cls = out_dir / pm.safe / "classes";
-            if (fs::is_directory(self_cls)) req.push_back("CLASSES=" + self_cls.string());
-            for (const auto& d : pm.deps) {
-                if (mods.count(d)) {
-                    fs::path dc = out_dir / mods.at(d).safe / "classes";
-                    if (fs::is_directory(dc)) req.push_back("CLASSES=" + dc.string());
+            std::set<std::string> seen_cls;
+            auto add_cls_dir = [&](const fs::path& d) {
+                if (fs::is_directory(d) && seen_cls.insert(d.string()).second) {
+                    req.push_back("CLASSES=" + d.string());
+                }
+            };
+            for (const auto& mp_id : pkg_mods) {
+                const auto& dm = mods.at(mp_id);
+                add_cls_dir(out_dir / dm.safe / "classes");
+                for (const auto& rsub : {"src/jvmMain/resources", "src/desktopMain/resources", "src/commonMain/resources", "src/main/resources"}) {
+                    add_cls_dir(fs::path(dm.dir) / rsub);
+                }
+                if (!dm.build_dir.empty()) {
+                    for (const auto& bsub : {
+                        "processedResources/jvm/main",
+                        "processedResources/desktop/main",
+                        "resources/main",
+                        "generated/moko-resources/desktopMain/res",
+                        "generated/moko-resources/jvmMain/res",
+                        "generated/moko-resources/commonMain/res",
+                        "generated/compose/resourceGenerator/preparedResources/commonMain"
+                    }) {
+                        add_cls_dir(fs::path(dm.build_dir) / bsub);
+                    }
+                }
+            }
+            for (const auto& e : cp_src) {
+                if (fs::is_directory(e) &&
+                    (e.find("processedResources") != std::string::npos || e.find("resources") != std::string::npos)) {
+                    add_cls_dir(fs::path(e));
                 }
             }
         }
-        const auto& cp_src = !pm.runtime_classpath.empty() ? pm.runtime_classpath : mod_final_cp[target];
         for (const auto& e : cp_src) {
-            if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar")) req.push_back("JAR=" + e);
+            if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar") && !is_sibling_build_jar(e)) {
+                req.push_back("JAR=" + e);
+            }
         }
         RpcResult pr = worker_rpc(port, "PACKAGE_DESKTOP", req);
         std::cout << "[spinel] PACKAGE_DESKTOP (" << (no_zip ? dist_dir.string() : zip_out.string()) << ") " << pr.header_line << "\n";
@@ -2304,17 +2355,53 @@ int main(int argc, char** argv) {
 
         std::vector<std::string> rcp;
         std::set<std::string> seen_rcp;
-        fs::path self_cls = out_dir / rm.safe / "classes";
-        if (fs::is_directory(self_cls) && seen_rcp.insert(self_cls.string()).second) rcp.push_back(self_cls.string());
-        for (const auto& d_path : rm.deps) {
-            auto dit = mods.find(d_path);
-            if (dit == mods.end()) continue;
-            fs::path dc = out_dir / dit->second.safe / "classes";
-            if (fs::is_directory(dc) && seen_rcp.insert(dc.string()).second) rcp.push_back(dc.string());
+        auto add_rcp = [&](const std::string& p) {
+            if (fs::exists(p) && seen_rcp.insert(p).second) rcp.push_back(p);
+        };
+        std::vector<std::string> run_mods;
+        {
+            std::set<std::string> vis;
+            std::vector<std::string> stack = {only_module};
+            while (!stack.empty()) {
+                std::string cur = stack.back();
+                stack.pop_back();
+                if (!vis.insert(cur).second || !mods.count(cur)) continue;
+                run_mods.push_back(cur);
+                for (const auto& d : mods.at(cur).deps) stack.push_back(d);
+            }
         }
+        for (const auto& mp_id : run_mods) {
+            const auto& dm = mods.at(mp_id);
+            add_rcp((out_dir / dm.safe / "classes").string());
+            for (const auto& rsub : {"src/jvmMain/resources", "src/desktopMain/resources", "src/commonMain/resources", "src/main/resources"}) {
+                add_rcp((fs::path(dm.dir) / rsub).string());
+            }
+            if (!dm.build_dir.empty()) {
+                for (const auto& bsub : {
+                    "processedResources/jvm/main",
+                    "processedResources/desktop/main",
+                    "resources/main",
+                    "generated/moko-resources/desktopMain/res",
+                    "generated/moko-resources/jvmMain/res",
+                    "generated/moko-resources/commonMain/res",
+                    "generated/compose/resourceGenerator/preparedResources/commonMain"
+                }) {
+                    add_rcp((fs::path(dm.build_dir) / bsub).string());
+                }
+            }
+        }
+        auto is_sibling_jar = [&](const std::string& p) {
+            if (!spinel::ends_with_ci(p, ".jar")) return false;
+            for (const auto& [d_dir, d_path] : dir_to_mod) {
+                if (spinel::path_starts_with_dir(p, d_dir)) return true;
+                const auto& dm = mods.at(d_path);
+                if (!dm.build_dir.empty() && spinel::path_starts_with_dir(p, dm.build_dir)) return true;
+            }
+            return false;
+        };
         const auto& base_rcp = !rm.runtime_classpath.empty() ? rm.runtime_classpath : mod_final_cp[only_module];
         for (const auto& e : base_rcp) {
-            if (seen_rcp.insert(e).second && fs::exists(e)) rcp.push_back(e);
+            if (!is_sibling_jar(e)) add_rcp(e);
         }
         std::ostringstream cp_str;
         for (size_t i = 0; i < rcp.size(); ++i) {
