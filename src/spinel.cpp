@@ -916,6 +916,7 @@ int main(int argc, char** argv) {
             if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
         } else if (sub == "apk") {
             auto_apk = true;
+            include_deps = true;
             std::string m = ":app";
             if (argc >= 3 && argv[2][0] != '-') { m = argv[2]; arg_start = 3; }
             only_module = m;
@@ -1502,7 +1503,10 @@ int main(int argc, char** argv) {
                 if (d_path != m.path && spinel::path_starts_with_dir(entry, d_dir)) {
                     const Module& dm = mods.at(d_path);
                     fs::path dep_classes = out_dir / dm.safe / "classes";
-                    if (!dm.sources.empty() && fs::exists(dep_classes) &&
+                    fs::path dep_manifest = out_dir / dm.safe / "files.manifest";
+                    std::error_code dep_ec;
+                    if (!dm.sources.empty() && fs::is_regular_file(dep_manifest, dep_ec) &&
+                        fs::is_directory(dep_classes, dep_ec) && !fs::is_empty(dep_classes, dep_ec) &&
                         (entry.find("compile_library_classes_jar") != std::string::npos ||
                          entry.find("kotlin-classes") != std::string::npos ||
                          entry.find("classes") != std::string::npos)) {
@@ -1534,7 +1538,10 @@ int main(int argc, char** argv) {
             auto dit = mods.find(d_path);
             if (dit == mods.end()) continue;
             fs::path dep_classes = out_dir / dit->second.safe / "classes";
-            if (fs::is_directory(dep_classes)) {
+            fs::path dep_manifest = out_dir / dit->second.safe / "files.manifest";
+            std::error_code dep_ec;
+            if (fs::is_regular_file(dep_manifest, dep_ec) &&
+                fs::is_directory(dep_classes, dep_ec) && !fs::is_empty(dep_classes, dep_ec)) {
                 std::string dep_str = dep_classes.string();
                 if (seen_cp.insert(dep_str).second) final_cp.push_back(dep_str);
                 sibling_compiled.insert(d_path);
@@ -1981,7 +1988,8 @@ int main(int argc, char** argv) {
                         if (!fs::is_regular_file(unpacked)) return;
                         mapped = unpacked.string();
                     }
-                    if (key != "android" && key != "core-lambda-stubs" && key != "R" &&
+                    const bool is_runtime_r_jar = (mapped.find("compile_and_runtime_not_namespaced_r_class_jar") != std::string::npos);
+                    if (key != "android" && key != "core-lambda-stubs" && (key != "R" || is_runtime_r_jar) &&
                         dex_seen.insert(mapped).second && dex_keys.insert(key).second && fs::exists(mapped)) {
                         dex_cp.push_back(mapped);
                     }
@@ -2054,10 +2062,12 @@ int main(int argc, char** argv) {
                             if (!android_jar.empty()) sreq.push_back("LIB=" + android_jar);
                             RpcResult sr = worker_rpc(port, "D8", sreq);
                             predex_ms += sr.worker_ms;
-                            if (sr.code == 0 && fs::is_regular_file(dep_zip)) {
-                                dep_dex_zips.push_back(dep_zip);
-                                cache_misses++;
+                            if (sr.code != 0 || !fs::is_regular_file(dep_zip)) {
+                                std::cerr << "[spinel] ERROR: D8 failed for sibling module classes: " << p.string() << "\n";
+                                return (sr.code != 0) ? sr.code : 1;
                             }
+                            dep_dex_zips.push_back(dep_zip);
+                            cache_misses++;
                         } else {
                             dep_dex_zips.push_back(dep_zip);
                             cache_hits++;
