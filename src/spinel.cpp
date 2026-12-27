@@ -1966,6 +1966,9 @@ int main(int argc, char** argv) {
                 std::vector<std::string> dex_cp;
                 std::set<std::string> dex_seen, dex_keys;
                 auto add_dex_entry = [&](const std::string& entry) {
+                    // Derive artifact_key from the original entry path BEFORE unpacking .aar
+                    // into aar-cache/<hash>.jar, so runtime .aar and compile classes.jar dedup cleanly.
+                    std::string key = artifact_key(entry);
                     std::string mapped = entry;
                     if (spinel::ends_with_ci(mapped, ".aar") && fs::is_regular_file(mapped)) {
                         fs::path aar_cache = default_cache_root() / "aar-cache";
@@ -1978,7 +1981,6 @@ int main(int argc, char** argv) {
                         if (!fs::is_regular_file(unpacked)) return;
                         mapped = unpacked.string();
                     }
-                    std::string key = artifact_key(mapped);
                     if (key != "android" && key != "core-lambda-stubs" && key != "R" &&
                         dex_seen.insert(mapped).second && dex_keys.insert(key).second && fs::exists(mapped)) {
                         dex_cp.push_back(mapped);
