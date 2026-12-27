@@ -763,8 +763,12 @@ static std::string artifact_key(const std::string& path_str) {
                 std::any_of(c.begin(), c.end(), [](unsigned char ch) { return std::isdigit(ch); })) {
                 return c;
             }
-            cur = cur.parent_path();
+            fs::path next = cur.parent_path();
+            if (next == cur) break;
+            cur = next;
         }
+        // Avoid colliding sibling module `.../classes` dirs or `R.jar` entries
+        if (stem == "classes" || stem.empty()) return spinel::normalize_path_cmp(path_str);
     }
     return stem;
 }
