@@ -1265,12 +1265,13 @@ int main(int argc, char** argv) {
         if (erc != 0) return erc;
     }
 
-    // Auto-adaptive heap budget from both total RAM and live available RAM (never starves OS/IDE)
+    // Auto-adaptive heap budget from both total RAM and live available RAM (never starves OS/IDE/emulator)
     if (worker_xmx.empty()) {
         uint64_t total_cap = host.total_ram_mb / 3;
-        uint64_t avail_cap = (host.avail_ram_mb * 55) / 100;
+        uint64_t avail_cap = (host.avail_ram_mb * 60) / 100;
         uint64_t budget_mb = std::min(total_cap, avail_cap);
-        if (budget_mb < 1024) budget_mb = 1024;
+        uint64_t min_floor = (host.total_ram_mb > 8192) ? 1536 : 1024;
+        if (budget_mb < min_floor) budget_mb = min_floor;
         if (budget_mb > 4096) budget_mb = 4096;
         worker_xmx = std::to_string(budget_mb) + "m";
     }
@@ -1284,9 +1285,9 @@ int main(int argc, char** argv) {
     fs::path dex_cache_dir = cache_dir_str.empty() ? default_cache_dir() : fs::absolute(cache_dir_str);
 
     int max_parallel = 1;
-    if (host.total_ram_mb > 8192 && host.avail_ram_mb >= 3500) {
+    if (host.total_ram_mb > 8192 && host.avail_ram_mb >= 2500) {
         int core_cap = std::max(1, static_cast<int>(host.cores) / 3);
-        int ram_cap = (host.avail_ram_mb >= 6500) ? 3 : 2;
+        int ram_cap = (host.avail_ram_mb >= 6000) ? 3 : 2;
         max_parallel = std::min(core_cap, ram_cap);
     }
 
@@ -2393,24 +2394,38 @@ int main(int argc, char** argv) {
 
                 if (!keystore.empty() && !no_sign) {
                     // Try fast in-process apksig inside SpinelWorker first; fallback to apksigner CLI
-                    RpcResult sr = worker_rpc(port, "SIGN_APK", {
+                    std::vector<std::string> sign_req = {
                         "KS=" + keystore,
                         "KS_PASS=" + ks_pass,
                         "KEY_PASS=" + key_pass,
                         "IN=" + aligned_apk.string(),
                         "OUT=" + out_apk_tmp.string()
-                    }, /*quiet=*/true);
+                    };
+                    if (!min_sdk.empty()) sign_req.push_back("MIN_SDK=" + min_sdk);
+                    RpcResult sr = worker_rpc(port, "SIGN_APK", sign_req, /*quiet=*/true);
                     if (sr.code == 0) {
                         std::cout << "[spinel] SIGN_APK (in-process) exit=0 in " << sr.worker_ms << " ms\n";
                     } else {
                         auto t_sg0 = std::chrono::steady_clock::now();
-                        int src = spinel::run_process(apksigner_bin, {
+                        std::vector<std::string> cli_args = {
                             "sign", "--ks", keystore,
                             "--ks-pass", ks_pass,
-                            "--key-pass", key_pass,
-                            "--out", out_apk_tmp.string(),
-                            aligned_apk.string()
-                        });
+                            "--key-pass", key_pass
+                        };
+                        if (!min_sdk.empty()) {
+                            cli_args.push_back("--min-sdk-version");
+                            cli_args.push_back(min_sdk);
+                            try {
+                                if (std::stoi(min_sdk) >= 24) {
+                                    cli_args.push_back("--v1-signing-enabled");
+                                    cli_args.push_back("false");
+                                }
+                            } catch (...) {}
+                        }
+                        cli_args.push_back("--out");
+                        cli_args.push_back(out_apk_tmp.string());
+                        cli_args.push_back(aligned_apk.string());
+                        int src = spinel::run_process(apksigner_bin, cli_args);
                         auto sg_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_sg0).count();
                         std::cout << "[spinel] APKSIGNER exit=" << src << " in " << sg_ms << " ms\n";
                         if (src != 0) {

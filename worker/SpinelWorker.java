@@ -730,22 +730,38 @@ public class SpinelWorker {
                         out.println("DONE");
                     } else if (cmd.equals("SIGN_APK")) {
                         try {
-                            String ks = null, ksPass = "pass:android", keyPass = "pass:android", inApk = null, outApk = null;
+                            String ks = null, ksPass = "pass:android", keyPass = "pass:android", inApk = null, outApk = null, minSdkStr = null;
                             for (String l : lines) {
                                 if (l.startsWith("KS=")) ks = l.substring(3);
                                 else if (l.startsWith("KS_PASS=")) ksPass = l.substring(8);
                                 else if (l.startsWith("KEY_PASS=")) keyPass = l.substring(9);
                                 else if (l.startsWith("IN=")) inApk = l.substring(3);
                                 else if (l.startsWith("OUT=")) outApk = l.substring(4);
+                                else if (l.startsWith("MIN_SDK=")) minSdkStr = l.substring(8);
                             }
                             if (ks == null || inApk == null || outApk == null) {
                                 out.println("CODE=1 MS=0");
                                 out.println("LOG:SIGN_APK requires KS=, IN=, OUT=");
                             } else {
                                 Class<?> tool = Class.forName("com.android.apksigner.ApkSignerTool");
-                                String[] sargs = new String[]{
-                                        "sign", "--ks", ks, "--ks-pass", ksPass, "--key-pass", keyPass, "--out", outApk, inApk
-                                };
+                                List<String> sargsList = new ArrayList<>(Arrays.asList(
+                                        "sign", "--ks", ks, "--ks-pass", ksPass, "--key-pass", keyPass
+                                ));
+                                if (minSdkStr != null && !minSdkStr.isEmpty()) {
+                                    sargsList.add("--min-sdk-version");
+                                    sargsList.add(minSdkStr);
+                                    try {
+                                        if (Integer.parseInt(minSdkStr) >= 24) {
+                                            // Android 7.0+ verifies v2/v3 signatures; skipping v1 avoids hashing every entry in the APK
+                                            sargsList.add("--v1-signing-enabled");
+                                            sargsList.add("false");
+                                        }
+                                    } catch (NumberFormatException ignored) {}
+                                }
+                                sargsList.add("--out");
+                                sargsList.add(outApk);
+                                sargsList.add(inApk);
+                                String[] sargs = sargsList.toArray(new String[0]);
                                 tool.getMethod("main", String[].class).invoke(null, (Object) sargs);
                                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                                 out.println("CODE=0 MS=" + ms);
