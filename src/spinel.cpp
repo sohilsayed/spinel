@@ -502,7 +502,7 @@ struct Module {
     std::vector<std::string> deps, sources, common_sources, java_sources, classpath, runtime_classpath, run_jvm_args, pluginClasspath, args;
     std::vector<std::string> test_sources, test_classpath, test_runtime_classpath, test_plugin_classpath, test_args;
     std::vector<std::string> res_dirs, assets_dirs, aidl_dirs, build_config_fields;
-    std::vector<std::string> sqldelight_tasks, sqldelight_dirs;
+    std::vector<std::string> sqldelight_tasks, sqldelight_dirs, prep_tasks;
 };
 
 static std::string infer_build_dir(const std::string& mod_dir, const std::string& explicit_bd, const std::vector<std::string>& args) {
@@ -1091,6 +1091,7 @@ int main(int argc, char** argv) {
         m.aidl_dirs = spinel::to_str_vec_opt(mv, "aidlDirs");
         m.sqldelight_tasks = spinel::to_str_vec_opt(mv, "sqldelightTasks");
         m.sqldelight_dirs = spinel::to_str_vec_opt(mv, "sqldelightDirs");
+        m.prep_tasks = spinel::to_str_vec_opt(mv, "prepTasks");
         m.deps = spinel::to_str_vec_opt(mv, "deps");
         m.sources = spinel::to_str_vec_opt(mv, "sources");
         m.common_sources = spinel::to_str_vec_opt(mv, "commonSources");
@@ -1414,6 +1415,63 @@ int main(int argc, char** argv) {
         }
         return 0;
     };
+
+    // Auto-run any custom Gradle producer tasks whose declared outputs are missing on disk
+    // (0 ms when outputs already exist; avoids porting project-specific buildSrc tasks).
+    if (!proj_root.empty()) {
+        std::vector<std::string> missing_prep_tasks;
+        std::set<std::string> seen_prep;
+        for (const auto& mp : topo.order) {
+            if (!target_mods.empty() && !target_mods.count(mp)) continue;
+            const Module& m = mods.at(mp);
+            for (const auto& spec : m.prep_tasks) {
+                size_t bar = spec.find('|');
+                if (bar == std::string::npos || bar == 0) continue;
+                std::string task_path = spec.substr(0, bar);
+                if (task_path.find("ProcessResources") != std::string::npos) continue;
+                bool any_missing = false;
+                size_t pos = bar + 1;
+                while (pos <= spec.size()) {
+                    size_t next_bar = spec.find('|', pos);
+                    std::string out_p = (next_bar == std::string::npos) ? spec.substr(pos) : spec.substr(pos, next_bar - pos);
+                    if (!out_p.empty()) {
+                        if (!fs::exists(out_p)) {
+                            any_missing = true;
+                            break;
+                        }
+                        if (fs::is_directory(out_p) && fs::is_empty(out_p)) {
+                            any_missing = true;
+                            break;
+                        }
+                    }
+                    if (next_bar == std::string::npos) break;
+                    pos = next_bar + 1;
+                }
+                if (any_missing && seen_prep.insert(task_path).second) {
+                    missing_prep_tasks.push_back(task_path);
+                }
+            }
+        }
+        if (!missing_prep_tasks.empty()) {
+#ifdef _WIN32
+            fs::path gradlew = proj_root / "gradlew.bat";
+#else
+            fs::path gradlew = proj_root / "gradlew";
+#endif
+            if (fs::is_regular_file(gradlew)) {
+                std::vector<std::string> gargs = {"--project-dir", proj_root.string(), "--no-daemon"};
+                for (const auto& prop : resolved_extract_props) gargs.push_back(prop);
+                for (const auto& t : missing_prep_tasks) gargs.push_back(t);
+                std::cout << "[spinel] Missing custom task outputs -> running " << missing_prep_tasks.size()
+                          << " Gradle prep task(s) automatically...\n";
+                int prc = spinel::run_process(gradlew.string(), gargs, false);
+                if (prc != 0) {
+                    std::cerr << "[spinel] ERROR: prep tasks failed (exit=" << prc << ")\n";
+                    return prc;
+                }
+            }
+        }
+    }
 
     for (const auto& wave : waves) {
         // Run targeted codegen checks sequentially per wave (0 ms unless .sq or moko-resources changed)

@@ -255,6 +255,35 @@ gradle.projectsEvaluated {
                     } catch (_: Throwable) {}
                 }
 
+                // Generic custom producer task discovery (zero project-specific porting):
+                // Inspect dependencies of compileTask & runTask and export any custom producer task
+                // with declared outputs as "taskPath|out1|out2|..." so spinel runs it automatically
+                // ONLY when one of its outputs is missing on disk.
+                val prepTasks = mutableListOf<String>()
+                val prepSeen = mutableSetOf<String>()
+                fun isStandardBuildTask(name: String): Boolean {
+                    val l = name.lowercase()
+                    return l.startsWith("compile") || l.startsWith("classes") || l == "jar" ||
+                        (l.endsWith("jar") && !l.contains("patch") && !l.contains("strip")) ||
+                        l.startsWith("process") || l.contains("processresources") || l.startsWith("check") || l.startsWith("test") ||
+                        (l.startsWith("generate") && l.endsWith("interface")) ||
+                        l.startsWith("generatemr") || l.startsWith("ksp") || l.startsWith("kapt")
+                }
+                for (rt in listOfNotNull(compileTask, runTask)) {
+                    try {
+                        for (dep in rt.taskDependencies.getDependencies(rt)) {
+                            if (isStandardBuildTask(dep.name)) continue
+                            if (!prepSeen.add(dep.path)) continue
+                            val outs = try {
+                                dep.outputs.files.files.map { it.absolutePath }.distinct()
+                            } catch (_: Throwable) { emptyList() }
+                            if (outs.isNotEmpty()) {
+                                prepTasks.add(dep.path + "|" + outs.joinToString("|"))
+                            }
+                        }
+                    } catch (_: Throwable) {}
+                }
+
                 if (mainClass.isEmpty()) {
                     try {
                         val appExt = p.extensions.findByName("application")
@@ -400,6 +429,7 @@ gradle.projectsEvaluated {
                     append("\"cmakePath\":").append(jsonEscape(cmakePath)).append(",")
                     append("\"sqldelightTasks\":").append(jsonArray(sqldelightTasks.distinct().sorted())).append(",")
                     append("\"sqldelightDirs\":").append(jsonArray(sqldelightDirs.sorted())).append(",")
+                    append("\"prepTasks\":").append(jsonArray(prepTasks.sorted())).append(",")
                     append("\"deps\":").append(jsonArray(depModules.sorted())).append(",")
                     append("\"sources\":").append(jsonArray(sources.sorted())).append(",")
                     append("\"commonSources\":").append(jsonArray(commonSources.sorted())).append(",")
