@@ -92,6 +92,42 @@ public class SpinelWorker {
         zos.closeEntry();
     }
 
+    private static void writeStoredFile(ZipOutputStream zos, String name, Path file, Set<String> written, byte[] buf) throws IOException {
+        if (!written.add(name)) return;
+        long size = 0;
+        CRC32 crc = new CRC32();
+        try (InputStream is = Files.newInputStream(file)) {
+            int r;
+            while ((r = is.read(buf)) > 0) {
+                crc.update(buf, 0, r);
+                size += r;
+            }
+        }
+        ZipEntry ne = new ZipEntry(name);
+        ne.setMethod(ZipEntry.STORED);
+        ne.setSize(size);
+        ne.setCompressedSize(size);
+        ne.setCrc(crc.getValue());
+        zos.putNextEntry(ne);
+        try (InputStream is = Files.newInputStream(file)) {
+            int r;
+            while ((r = is.read(buf)) > 0) zos.write(buf, 0, r);
+        }
+        zos.closeEntry();
+    }
+
+    private static void writeDeflatedFile(ZipOutputStream zos, String name, Path file, Set<String> written, byte[] buf) throws IOException {
+        if (!written.add(name)) return;
+        ZipEntry ne = new ZipEntry(name);
+        ne.setMethod(ZipEntry.DEFLATED);
+        zos.putNextEntry(ne);
+        try (InputStream is = Files.newInputStream(file)) {
+            int r;
+            while ((r = is.read(buf)) > 0) zos.write(buf, 0, r);
+        }
+        zos.closeEntry();
+    }
+
     /**
      * Fast, zero-dependency Java .class constant-pool reader: extracts all referenced internal class names
      * (CONSTANT_Class_info entries, e.g. "android/os/Bundle") from a classfile byte array.
@@ -212,141 +248,147 @@ public class SpinelWorker {
             boolean compressDex
     ) throws IOException {
         if (outApk.getParent() != null) Files.createDirectories(outApk.getParent());
+        Path tmpApk = outApk.resolveSibling(outApk.getFileName().toString() + ".tmp");
         Set<String> written = new HashSet<>();
-        try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(outApk), 1 << 20))) {
-            zos.setLevel(java.util.zip.Deflater.BEST_SPEED);
-            // 1. Copy base resources (.ap_), preserving STORED entries (e.g., resources.arsc)
-            try (ZipFile zf = new ZipFile(resAp.toFile())) {
-                Enumeration<? extends ZipEntry> entries = zf.entries();
-                byte[] buf = new byte[65536];
-                while (entries.hasMoreElements()) {
-                    ZipEntry e = entries.nextElement();
-                    if (e.getName().startsWith("META-INF/")) continue;
-                    if (!written.add(e.getName())) continue;
-                    ZipEntry ne = new ZipEntry(e.getName());
-                    if (e.getMethod() == ZipEntry.STORED) {
-                        ne.setMethod(ZipEntry.STORED);
-                        ne.setSize(e.getSize());
-                        ne.setCompressedSize(e.getCompressedSize());
-                        ne.setCrc(e.getCrc());
-                    }
-                    zos.putNextEntry(ne);
-                    if (!e.isDirectory()) {
-                        try (InputStream is = zf.getInputStream(e)) {
-                            int r;
-                            while ((r = is.read(buf)) > 0) zos.write(buf, 0, r);
+        byte[] buf = new byte[65536];
+        try {
+            try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(tmpApk), 1 << 20))) {
+                zos.setLevel(java.util.zip.Deflater.BEST_SPEED);
+                // 1. Copy base resources (.ap_), preserving STORED entries (e.g., resources.arsc)
+                try (ZipFile zf = new ZipFile(resAp.toFile())) {
+                    Enumeration<? extends ZipEntry> entries = zf.entries();
+                    while (entries.hasMoreElements()) {
+                        ZipEntry e = entries.nextElement();
+                        if (e.getName().startsWith("META-INF/")) continue;
+                        if (!written.add(e.getName())) continue;
+                        ZipEntry ne = new ZipEntry(e.getName());
+                        if (e.getMethod() == ZipEntry.STORED) {
+                            ne.setMethod(ZipEntry.STORED);
+                            ne.setSize(e.getSize());
+                            ne.setCompressedSize(e.getCompressedSize());
+                            ne.setCrc(e.getCrc());
                         }
-                    }
-                    zos.closeEntry();
-                }
-            }
-
-            // 2. Add classes*.dex across all dexDirs (STORED uncompressed, sequentially numbered)
-            int dexIdx = 1;
-            for (Path dexDir : dexDirs) {
-                if (dexDir == null || !Files.isDirectory(dexDir)) continue;
-                List<Path> dexFiles = new ArrayList<>();
-                try (var stream = Files.list(dexDir)) {
-                    stream.filter(p -> p.getFileName().toString().endsWith(".dex"))
-                          .sorted(Comparator.comparing(p -> {
-                              String n = p.getFileName().toString();
-                              if (n.equals("classes.dex")) return 1;
-                              if (n.startsWith("classes") && n.endsWith(".dex")) {
-                                  try { return Integer.parseInt(n.substring(7, n.length() - 4)); } catch (Exception ignored) {}
-                              }
-                              return 9999;
-                          }))
-                          .forEach(dexFiles::add);
-                }
-                for (Path df : dexFiles) {
-                    String entryName = (dexIdx == 1) ? "classes.dex" : ("classes" + dexIdx + ".dex");
-                    dexIdx++;
-                    if (compressDex) {
-                        writeDeflatedEntry(zos, entryName, Files.readAllBytes(df), written);
-                    } else {
-                        writeStoredEntry(zos, entryName, Files.readAllBytes(df), written);
-                    }
-                }
-            }
-
-            // 3. Add native .so libraries (STORED uncompressed, 4KB-aligned by zipalign -p 4)
-            for (Path sd : soDirs) {
-                if (!Files.isDirectory(sd)) continue;
-                try (var stream = Files.walk(sd, FileVisitOption.FOLLOW_LINKS)) {
-                    stream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".so"))
-                          .sorted()
-                          .forEach(so -> {
-                              try {
-                                  String entryName = "lib/" + abi + "/" + so.getFileName().toString();
-                                  writeStoredEntry(zos, entryName, Files.readAllBytes(so), written);
-                              } catch (IOException ex) {
-                                  throw new UncheckedIOException(ex);
-                              }
-                          });
-                }
-            }
-
-            // 4. Add merged assets/
-            for (Path ad : assetsDirs) {
-                if (!Files.isDirectory(ad)) continue;
-                try (var stream = Files.walk(ad, FileVisitOption.FOLLOW_LINKS)) {
-                    stream.filter(Files::isRegularFile).sorted().forEach(af -> {
-                        try {
-                            String rel = ad.relativize(af).toString().replace('\\', '/');
-                            writeDeflatedEntry(zos, "assets/" + rel, Files.readAllBytes(af), written);
-                        } catch (IOException ex) {
-                            throw new UncheckedIOException(ex);
-                        }
-                    });
-                }
-            }
-
-            // 5. Add Java resources (META-INF/services/* merged, *.kotlin_builtins, okhttp publicsuffixes, etc.)
-            if (javaResJars != null && !javaResJars.isEmpty()) {
-                Map<String, LinkedHashSet<String>> mergedServices = new LinkedHashMap<>();
-                byte[] buf = new byte[65536];
-                for (Path jr : javaResJars) {
-                    if (jr == null || !Files.isRegularFile(jr)) continue;
-                    try (ZipFile zf = new ZipFile(jr.toFile())) {
-                        Enumeration<? extends ZipEntry> entries = zf.entries();
-                        while (entries.hasMoreElements()) {
-                            ZipEntry e = entries.nextElement();
-                            if (e.isDirectory()) continue;
-                            String name = e.getName();
-                            if (name.endsWith(".class") || name.endsWith(".dex") || name.equals("AndroidManifest.xml") ||
-                                name.equals("resources.arsc") || name.startsWith("res/") || name.startsWith("assets/") ||
-                                name.startsWith("lib/") || name.equals("META-INF/MANIFEST.MF") ||
-                                name.endsWith(".SF") || name.endsWith(".DSA") || name.endsWith(".RSA") || name.endsWith(".EC") ||
-                                name.startsWith("META-INF/versions/")) {
-                                continue;
+                        zos.putNextEntry(ne);
+                        if (!e.isDirectory()) {
+                            try (InputStream is = zf.getInputStream(e)) {
+                                int r;
+                                while ((r = is.read(buf)) > 0) zos.write(buf, 0, r);
                             }
-                            if (name.startsWith("META-INF/services/")) {
-                                try (InputStream is = zf.getInputStream(e)) {
-                                    String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-                                    LinkedHashSet<String> set = mergedServices.computeIfAbsent(name, k -> new LinkedHashSet<>());
-                                    for (String line : content.split("\\r?\\n")) {
-                                        String tr = line.trim();
-                                        if (!tr.isEmpty()) set.add(tr);
+                        }
+                        zos.closeEntry();
+                    }
+                }
+
+                // 2. Add classes*.dex across all dexDirs (streamed, STORED uncompressed by default)
+                int dexIdx = 1;
+                for (Path dexDir : dexDirs) {
+                    if (dexDir == null || !Files.isDirectory(dexDir)) continue;
+                    List<Path> dexFiles = new ArrayList<>();
+                    try (var stream = Files.list(dexDir)) {
+                        stream.filter(p -> p.getFileName().toString().endsWith(".dex"))
+                              .sorted(Comparator.comparing(p -> {
+                                  String n = p.getFileName().toString();
+                                  if (n.equals("classes.dex")) return 1;
+                                  if (n.startsWith("classes") && n.endsWith(".dex")) {
+                                      try { return Integer.parseInt(n.substring(7, n.length() - 4)); } catch (Exception ignored) {}
+                                  }
+                                  return 9999;
+                              }))
+                              .forEach(dexFiles::add);
+                    }
+                    for (Path df : dexFiles) {
+                        String entryName = (dexIdx == 1) ? "classes.dex" : ("classes" + dexIdx + ".dex");
+                        dexIdx++;
+                        if (compressDex) {
+                            writeDeflatedFile(zos, entryName, df, written, buf);
+                        } else {
+                            writeStoredFile(zos, entryName, df, written, buf);
+                        }
+                    }
+                }
+
+                // 3. Add native .so libraries (streamed STORED uncompressed, 4KB-aligned by zipalign -p 4)
+                for (Path sd : soDirs) {
+                    if (!Files.isDirectory(sd)) continue;
+                    try (var stream = Files.walk(sd, FileVisitOption.FOLLOW_LINKS)) {
+                        stream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".so"))
+                              .sorted()
+                              .forEach(so -> {
+                                  try {
+                                      String entryName = "lib/" + abi + "/" + so.getFileName().toString();
+                                      writeStoredFile(zos, entryName, so, written, buf);
+                                  } catch (IOException ex) {
+                                      throw new UncheckedIOException(ex);
+                                  }
+                              });
+                    }
+                }
+
+                // 4. Add merged assets/ (streamed)
+                for (Path ad : assetsDirs) {
+                    if (!Files.isDirectory(ad)) continue;
+                    try (var stream = Files.walk(ad, FileVisitOption.FOLLOW_LINKS)) {
+                        stream.filter(Files::isRegularFile).sorted().forEach(af -> {
+                            try {
+                                String rel = ad.relativize(af).toString().replace('\\', '/');
+                                writeDeflatedFile(zos, "assets/" + rel, af, written, buf);
+                            } catch (IOException ex) {
+                                throw new UncheckedIOException(ex);
+                            }
+                        });
+                    }
+                }
+
+                // 5. Add Java resources (META-INF/services/* merged, *.kotlin_builtins, okhttp publicsuffixes, etc.)
+                if (javaResJars != null && !javaResJars.isEmpty()) {
+                    Map<String, LinkedHashSet<String>> mergedServices = new LinkedHashMap<>();
+                    for (Path jr : javaResJars) {
+                        if (jr == null || !Files.isRegularFile(jr)) continue;
+                        try (ZipFile zf = new ZipFile(jr.toFile())) {
+                            Enumeration<? extends ZipEntry> entries = zf.entries();
+                            while (entries.hasMoreElements()) {
+                                ZipEntry e = entries.nextElement();
+                                if (e.isDirectory()) continue;
+                                String name = e.getName();
+                                if (name.endsWith(".class") || name.endsWith(".dex") || name.equals("AndroidManifest.xml") ||
+                                    name.equals("resources.arsc") || name.startsWith("res/") || name.startsWith("assets/") ||
+                                    name.startsWith("lib/") || name.equals("META-INF/MANIFEST.MF") ||
+                                    name.endsWith(".SF") || name.endsWith(".DSA") || name.endsWith(".RSA") || name.endsWith(".EC") ||
+                                    name.startsWith("META-INF/versions/")) {
+                                    continue;
+                                }
+                                if (name.startsWith("META-INF/services/")) {
+                                    try (InputStream is = zf.getInputStream(e)) {
+                                        String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                                        LinkedHashSet<String> set = mergedServices.computeIfAbsent(name, k -> new LinkedHashSet<>());
+                                        for (String line : content.split("\\r?\\n")) {
+                                            String tr = line.trim();
+                                            if (!tr.isEmpty()) set.add(tr);
+                                        }
                                     }
+                                } else if (written.add(name)) {
+                                    ZipEntry ne = new ZipEntry(name);
+                                    ne.setMethod(ZipEntry.DEFLATED);
+                                    zos.putNextEntry(ne);
+                                    try (InputStream is = zf.getInputStream(e)) {
+                                        int r;
+                                        while ((r = is.read(buf)) > 0) zos.write(buf, 0, r);
+                                    }
+                                    zos.closeEntry();
                                 }
-                            } else if (written.add(name)) {
-                                ZipEntry ne = new ZipEntry(name);
-                                ne.setMethod(ZipEntry.DEFLATED);
-                                zos.putNextEntry(ne);
-                                try (InputStream is = zf.getInputStream(e)) {
-                                    int r;
-                                    while ((r = is.read(buf)) > 0) zos.write(buf, 0, r);
-                                }
-                                zos.closeEntry();
                             }
-                        }
-                    } catch (IOException ignored) {}
-                }
-                for (Map.Entry<String, LinkedHashSet<String>> se : mergedServices.entrySet()) {
-                    String body = String.join("\n", se.getValue()) + "\n";
-                    writeDeflatedEntry(zos, se.getKey(), body.getBytes(StandardCharsets.UTF_8), written);
+                        } catch (IOException ignored) {}
+                    }
+                    for (Map.Entry<String, LinkedHashSet<String>> se : mergedServices.entrySet()) {
+                        String body = String.join("\n", se.getValue()) + "\n";
+                        writeDeflatedEntry(zos, se.getKey(), body.getBytes(StandardCharsets.UTF_8), written);
+                    }
                 }
             }
+            Files.move(tmpApk, outApk, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException ex) {
+            try { Files.deleteIfExists(tmpApk); } catch (IOException ignored) {}
+            throw ex;
         }
     }
 

@@ -1855,8 +1855,15 @@ int main(int argc, char** argv) {
             // 1. Diff .class files in app_classes and map each to one of 8 stable DEX buckets
             static constexpr int NUM_BUCKETS = 8;
             fs::path app_files_man = out_dir / am.safe / "files.manifest";
+            fs::path bucket_ver_file = app_dex_dir / ".bucket_v2";
             std::error_code ad_ec;
+            if (!fs::is_regular_file(bucket_ver_file, ad_ec)) {
+                for (int b = 0; b < NUM_BUCKETS; ++b) {
+                    fs::remove_all(app_dex_dir / ("b" + std::to_string(b)), ad_ec);
+                }
+            }
             bool app_dex_fast_ok = (compiled_cnt.load() == 0 && !force_repackage &&
+                                    fs::is_regular_file(bucket_ver_file, ad_ec) &&
                                     fs::is_regular_file(cls_manifest_path, ad_ec) &&
                                     fs::is_regular_file(app_dex_dir / "b0" / "classes.dex", ad_ec) &&
                                     (!fs::is_regular_file(app_files_man, ad_ec) ||
@@ -1869,12 +1876,16 @@ int main(int argc, char** argv) {
                 std::cout << "[spinel] D8 APP MERGE: up-to-date\n";
             } else {
             auto bucket_for = [](const std::string& rel) -> int {
-                // Hash by outer class name (strip "$..." nested suffix) so an outer class and
-                // all its inner/nested classes always merge in the same D8 bucket, preventing
-                // D8 synthetic lambdas (Foo$0, Foo$1) from colliding with real nested classes.
-                size_t slash = rel.find_last_of('/');
-                size_t dollar = rel.find('$', (slash == std::string::npos) ? 0 : slash + 1);
-                std::string outer = (dollar == std::string::npos) ? rel : rel.substr(0, dollar);
+                // Hash by outer class name (strip ".class" AND "$..." nested suffix) so
+                // Foo.class and Foo$1.class produce the exact same key and ALWAYS merge in
+                // the same D8 bucket, preventing synthetic lambda name collisions.
+                std::string outer = rel;
+                if (outer.size() > 6 && outer.compare(outer.size() - 6, 6, ".class") == 0) {
+                    outer.resize(outer.size() - 6);
+                }
+                size_t slash = outer.find_last_of('/');
+                size_t dollar = outer.find('$', (slash == std::string::npos) ? 0 : slash + 1);
+                if (dollar != std::string::npos) outer.resize(dollar);
                 uint64_t h = spinel::fnv_bytes(14695981039346656037ULL, outer.data(), outer.size());
                 return static_cast<int>(h % NUM_BUCKETS);
             };
@@ -1934,8 +1945,7 @@ int main(int argc, char** argv) {
             }
 
             // 2. Tier 2: 8-bucket incremental APP MERGE (only re-merges buckets touched by edited classes!)
-            int merged_buckets = 0;
-            long total_app_merge_ms = 0;
+            std::vector<int> dirty_list;
             for (int b = 0; b < NUM_BUCKETS; ++b) {
                 fs::path bdir = app_dex_dir / ("b" + std::to_string(b));
                 if (bucket_dex_files[b].empty()) {
@@ -1945,9 +1955,19 @@ int main(int argc, char** argv) {
                     }
                     continue;
                 }
-                bool need_b = dirty_buckets.count(b) > 0 || !fs::is_regular_file(bdir / "classes.dex");
-                if (need_b) {
-                    if (!require_worker()) return 1;
+                if (dirty_buckets.count(b) > 0 || !fs::is_regular_file(bdir / "classes.dex")) {
+                    dirty_list.push_back(b);
+                }
+                apk_dex_dirs.push_back(bdir);
+            }
+            if (!dirty_list.empty()) {
+                if (!require_worker()) return 1;
+                auto t_am0 = std::chrono::steady_clock::now();
+                std::atomic<int> merge_err{0};
+                std::atomic<size_t> next_b{0};
+                std::mutex err_mtx;
+                auto run_bucket = [&](int b) {
+                    fs::path bdir = app_dex_dir / ("b" + std::to_string(b));
                     fs::create_directories(bdir);
                     for (const auto& e : fs::directory_iterator(bdir)) {
                         if (e.is_regular_file() && e.path().extension() == ".dex") {
@@ -1965,19 +1985,41 @@ int main(int argc, char** argv) {
                         if (fs::is_regular_file(df)) mreq.push_back("PROG=" + df.string());
                     }
                     RpcResult mr = worker_rpc(port, "D8", mreq);
-                    total_app_merge_ms += mr.worker_ms;
                     if (mr.code != 0) {
+                        std::lock_guard<std::mutex> lk(err_mtx);
                         std::cerr << "[spinel] FAILED D8 APP MERGE bucket " << b << " (exit=" << mr.code << ")\n";
-                        return mr.code;
+                        int expected = 0;
+                        merge_err.compare_exchange_strong(expected, mr.code);
                     }
-                    merged_buckets++;
+                };
+                int d8_conc = std::min(max_parallel, static_cast<int>(dirty_list.size()));
+                if (d8_conc <= 1) {
+                    for (int b : dirty_list) {
+                        run_bucket(b);
+                        if (merge_err.load() != 0) return merge_err.load();
+                    }
+                } else {
+                    std::vector<std::thread> threads;
+                    threads.reserve(d8_conc);
+                    for (int t = 0; t < d8_conc; ++t) {
+                        threads.emplace_back([&]() {
+                            while (merge_err.load() == 0) {
+                                size_t idx = next_b.fetch_add(1);
+                                if (idx >= dirty_list.size()) break;
+                                run_bucket(dirty_list[idx]);
+                            }
+                        });
+                    }
+                    for (auto& th : threads) th.join();
+                    if (merge_err.load() != 0) return merge_err.load();
                 }
-                apk_dex_dirs.push_back(bdir);
-            }
-            if (merged_buckets > 0) {
-                std::cout << "[spinel] D8 APP MERGE (" << merged_buckets << "/" << NUM_BUCKETS
-                          << " buckets -> app-dex/) exit=0 in " << total_app_merge_ms << " ms\n";
+                auto am_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_am0).count();
+                std::ofstream(bucket_ver_file) << "2\n";
+                std::cout << "[spinel] D8 APP MERGE (" << dirty_list.size() << "/" << NUM_BUCKETS
+                          << " buckets -> app-dex/) exit=0 in " << am_ms << " ms\n";
             } else {
+                std::ofstream(bucket_ver_file) << "2\n";
                 std::cout << "[spinel] D8 APP MERGE: up-to-date\n";
             }
             } // end !app_dex_fast_ok
@@ -2017,12 +2059,21 @@ int main(int argc, char** argv) {
                 };
                 for (const auto& entry : mods.at(dex_module).runtime_classpath) add_dex_entry(entry);
                 for (const auto& entry : mod_final_cp[dex_module]) add_dex_entry(entry);
-                int cache_hits = 0, cache_misses = 0;
+                int cache_hits = 0;
+                std::atomic<int> cache_misses{0};
                 long predex_ms = 0;
-                const size_t total_dex_cp = dex_cp.size();
-                size_t cp_idx = 0;
-                for (const auto& cp_entry : dex_cp) {
-                    cp_idx++;
+                struct PredexJob {
+                    size_t slot;
+                    bool is_sibling;
+                    fs::path src_path;
+                    fs::path tmp_zip;
+                    fs::path final_zip;
+                    std::string label;
+                };
+                std::vector<fs::path> dep_slots(dex_cp.size());
+                std::vector<PredexJob> predex_jobs;
+                for (size_t i = 0; i < dex_cp.size(); ++i) {
+                    const auto& cp_entry = dex_cp[i];
                     fs::path p(cp_entry);
                     if (!fs::exists(p)) continue;
                     if (fs::is_regular_file(p) && p.extension() == ".jar") {
@@ -2034,35 +2085,9 @@ int main(int argc, char** argv) {
                         fs::path cached_zip = dex_cache_dir / (key + ".dex.zip");
                         if (fs::is_regular_file(cached_zip)) {
                             cache_hits++;
-                            dep_dex_zips.push_back(cached_zip);
+                            dep_slots[i] = cached_zip;
                         } else {
-                            if (!require_worker()) return 1;
-                            fs::path tmp_zip = dex_cache_dir / (key + ".tmp.zip");
-                            std::vector<std::string> jreq = {
-                                "MIN_API=" + min_sdk,
-                                "MODE=INTERMEDIATE",
-                                "OUT=" + tmp_zip.string(),
-                                "PROG=" + p.string()
-                            };
-                            if (!android_jar.empty()) jreq.push_back("LIB=" + android_jar);
-                            RpcResult jr = worker_rpc(port, "D8", jreq);
-                            predex_ms += jr.worker_ms;
-                            if (jr.code != 0) {
-                                std::error_code ec;
-                                fs::remove(tmp_zip, ec);
-                                std::cerr << "[spinel] WARNING: pre-dex failed for " << fname << "\n";
-                                continue;
-                            }
-                            if (fs::is_regular_file(tmp_zip)) {
-                                std::error_code ec;
-                                fs::rename(tmp_zip, cached_zip, ec);
-                                dep_dex_zips.push_back(cached_zip);
-                                cache_misses++;
-                            }
-                            if ((cache_misses % 25) == 0 || cp_idx == total_dex_cp) {
-                                std::cout << "[spinel] PRE-DEX progress " << cp_idx << "/" << total_dex_cp
-                                          << " (hits=" << cache_hits << ", misses=" << cache_misses << ")\n" << std::flush;
-                            }
+                            predex_jobs.push_back({i, false, p, dex_cache_dir / (key + ".tmp.zip"), cached_zip, fname});
                         }
                     } else if (fs::is_directory(p)) {
                         fs::path dep_zip = p.parent_path() / "dep.dex.zip";
@@ -2073,31 +2098,94 @@ int main(int argc, char** argv) {
                             if (fs::last_write_time(dep_man, ec) > fs::last_write_time(dep_zip, ec)) needs_dex = true;
                         }
                         if (needs_dex) {
-                            if (!require_worker()) return 1;
-                            std::vector<std::string> sreq = {
-                                "MIN_API=" + min_sdk,
-                                "MODE=INTERMEDIATE",
-                                "OUT=" + dep_zip.string(),
-                                "PROG=" + p.string()
-                            };
-                            if (!android_jar.empty()) sreq.push_back("LIB=" + android_jar);
-                            RpcResult sr = worker_rpc(port, "D8", sreq);
-                            predex_ms += sr.worker_ms;
-                            if (sr.code != 0 || !fs::is_regular_file(dep_zip)) {
-                                std::cerr << "[spinel] ERROR: D8 failed for sibling module classes: " << p.string() << "\n";
-                                return (sr.code != 0) ? sr.code : 1;
-                            }
-                            dep_dex_zips.push_back(dep_zip);
-                            cache_misses++;
+                            predex_jobs.push_back({i, true, p, p.parent_path() / "dep.dex.tmp.zip", dep_zip, p.string()});
                         } else {
-                            dep_dex_zips.push_back(dep_zip);
+                            dep_slots[i] = dep_zip;
                             cache_hits++;
                         }
                     }
                 }
-                if (cache_hits > 0 || cache_misses > 0) {
+                if (!predex_jobs.empty()) {
+                    if (!require_worker()) return 1;
+                    auto t_pd0 = std::chrono::steady_clock::now();
+                    std::atomic<size_t> next_job{0};
+                    std::atomic<int> sibling_err{0};
+                    std::mutex pd_mtx;
+                    int predex_conc = std::min(4, std::max(1, max_parallel * 2));
+                    predex_conc = std::min(predex_conc, static_cast<int>(predex_jobs.size()));
+                    auto run_predex = [&](const PredexJob& job) {
+                        std::vector<std::string> jreq = {
+                            "MIN_API=" + min_sdk,
+                            "MODE=INTERMEDIATE",
+                            "OUT=" + job.tmp_zip.string(),
+                            "PROG=" + job.src_path.string()
+                        };
+                        if (!android_jar.empty()) jreq.push_back("LIB=" + android_jar);
+                        RpcResult jr = worker_rpc(port, "D8", jreq);
+                        if (jr.code != 0 || !fs::is_regular_file(job.tmp_zip)) {
+                            std::error_code ec;
+                            fs::remove(job.tmp_zip, ec);
+                            std::lock_guard<std::mutex> lk(pd_mtx);
+                            if (job.is_sibling) {
+                                std::cerr << "[spinel] ERROR: D8 failed for sibling module classes: " << job.label << "\n";
+                                int expected = 0;
+                                sibling_err.compare_exchange_strong(expected, (jr.code != 0) ? jr.code : 1);
+                            } else {
+                                std::cerr << "[spinel] WARNING: pre-dex failed for " << job.label << "\n";
+                            }
+                            return;
+                        }
+                        std::error_code ec;
+                        fs::rename(job.tmp_zip, job.final_zip, ec);
+                        if (ec) {
+                            fs::remove(job.final_zip, ec);
+                            ec.clear();
+                            fs::rename(job.tmp_zip, job.final_zip, ec);
+                        }
+                        if (!ec && fs::is_regular_file(job.final_zip)) {
+                            dep_slots[job.slot] = job.final_zip;
+                            int done_cnt = ++cache_misses;
+                            if ((done_cnt % 25) == 0 || done_cnt == static_cast<int>(predex_jobs.size())) {
+                                std::lock_guard<std::mutex> lk(pd_mtx);
+                                std::cout << "[spinel] PRE-DEX progress " << done_cnt << "/" << predex_jobs.size()
+                                          << " newly dexed (hits=" << cache_hits << ")\n" << std::flush;
+                            }
+                        } else if (job.is_sibling) {
+                            std::lock_guard<std::mutex> lk(pd_mtx);
+                            std::cerr << "[spinel] ERROR: failed to finalize sibling dep.dex.zip for " << job.label << "\n";
+                            int expected = 0;
+                            sibling_err.compare_exchange_strong(expected, 1);
+                        }
+                    };
+                    if (predex_conc <= 1) {
+                        for (const auto& job : predex_jobs) {
+                            if (sibling_err.load() != 0) break;
+                            run_predex(job);
+                        }
+                    } else {
+                        std::vector<std::thread> threads;
+                        threads.reserve(predex_conc);
+                        for (int t = 0; t < predex_conc; ++t) {
+                            threads.emplace_back([&]() {
+                                while (sibling_err.load() == 0) {
+                                    size_t idx = next_job.fetch_add(1);
+                                    if (idx >= predex_jobs.size()) break;
+                                    run_predex(predex_jobs[idx]);
+                                }
+                            });
+                        }
+                        for (auto& th : threads) th.join();
+                    }
+                    predex_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t_pd0).count();
+                    if (sibling_err.load() != 0) return sibling_err.load();
+                }
+                for (const auto& dz : dep_slots) {
+                    if (!dz.empty()) dep_dex_zips.push_back(dz);
+                }
+                if (cache_hits > 0 || cache_misses.load() > 0) {
                     std::cout << "[spinel] PRE-DEX CACHE: " << cache_hits << " hits, "
-                              << cache_misses << " newly dexed in " << predex_ms << " ms\n";
+                              << cache_misses.load() << " newly dexed in " << predex_ms << " ms\n";
                 }
 
                 // Check if deps-dex/ is already merged for this exact set of dep_dex_zips
@@ -2288,10 +2376,20 @@ int main(int argc, char** argv) {
                 int zrc = spinel::run_process(zipalign_bin, {"-f", "-p", "4", unsigned_apk.string(), aligned_apk.string()});
                 auto za_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_za0).count();
                 std::cout << "[spinel] ZIPALIGN exit=" << zrc << " in " << za_ms << " ms\n";
-                if (zrc != 0) return zrc;
+                {
+                    std::error_code rm_ec;
+                    fs::remove(unsigned_apk, rm_ec);
+                }
+                if (zrc != 0) {
+                    std::error_code rm_ec;
+                    fs::remove(aligned_apk, rm_ec);
+                    return zrc;
+                }
 
                 fs::path out_apk_path(out_apk);
                 if (out_apk_path.has_parent_path()) fs::create_directories(out_apk_path.parent_path());
+                fs::path out_apk_tmp = out_apk_path;
+                out_apk_tmp += ".tmp";
 
                 if (!keystore.empty() && !no_sign) {
                     // Try fast in-process apksig inside SpinelWorker first; fallback to apksigner CLI
@@ -2300,7 +2398,7 @@ int main(int argc, char** argv) {
                         "KS_PASS=" + ks_pass,
                         "KEY_PASS=" + key_pass,
                         "IN=" + aligned_apk.string(),
-                        "OUT=" + out_apk
+                        "OUT=" + out_apk_tmp.string()
                     }, /*quiet=*/true);
                     if (sr.code == 0) {
                         std::cout << "[spinel] SIGN_APK (in-process) exit=0 in " << sr.worker_ms << " ms\n";
@@ -2310,19 +2408,51 @@ int main(int argc, char** argv) {
                             "sign", "--ks", keystore,
                             "--ks-pass", ks_pass,
                             "--key-pass", key_pass,
-                            "--out", out_apk,
+                            "--out", out_apk_tmp.string(),
                             aligned_apk.string()
                         });
                         auto sg_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_sg0).count();
                         std::cout << "[spinel] APKSIGNER exit=" << src << " in " << sg_ms << " ms\n";
-                        if (src != 0) return src;
+                        if (src != 0) {
+                            std::error_code rm_ec;
+                            fs::remove(out_apk_tmp, rm_ec);
+                            fs::remove(aligned_apk, rm_ec);
+                            return src;
+                        }
+                    }
+                    std::error_code mv_ec;
+                    fs::rename(out_apk_tmp, out_apk_path, mv_ec);
+                    if (mv_ec) {
+                        fs::remove(out_apk_path, mv_ec);
+                        mv_ec.clear();
+                        fs::rename(out_apk_tmp, out_apk_path, mv_ec);
+                    }
+                    if (mv_ec) {
+                        std::cerr << "[spinel] ERROR finalizing signed APK to " << out_apk << ": " << mv_ec.message() << "\n";
+                        fs::remove(out_apk_tmp, mv_ec);
+                        fs::remove(aligned_apk, mv_ec);
+                        return 1;
+                    }
+                    {
+                        std::error_code rm_ec;
+                        fs::remove(aligned_apk, rm_ec);
                     }
                 } else {
                     std::error_code ec;
-                    fs::copy_file(aligned_apk, out_apk_path, fs::copy_options::overwrite_existing, ec);
+                    fs::rename(aligned_apk, out_apk_path, ec);
                     if (ec) {
-                        std::cerr << "[spinel] ERROR copying unsigned aligned APK to " << out_apk << ": " << ec.message() << "\n";
-                        return 1;
+                        fs::remove(out_apk_path, ec);
+                        ec.clear();
+                        fs::rename(aligned_apk, out_apk_path, ec);
+                    }
+                    if (ec) {
+                        fs::copy_file(aligned_apk, out_apk_path, fs::copy_options::overwrite_existing, ec);
+                        if (ec) {
+                            std::cerr << "[spinel] ERROR writing unsigned aligned APK to " << out_apk << ": " << ec.message() << "\n";
+                            return 1;
+                        }
+                        std::error_code rm_ec;
+                        fs::remove(aligned_apk, rm_ec);
                     }
                     std::cout << "[spinel] Wrote unsigned aligned APK -> " << out_apk << "\n";
                 }

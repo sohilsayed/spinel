@@ -11,7 +11,15 @@ if %ERRORLEVEL% NEQ 0 exit /b %ERRORLEVEL%
 mkdir "%DEST%" 2>nul
 mkdir "%DEST%\worker" 2>nul
 mkdir "%DEST%\extractor" 2>nul
+if exist "%DEST%\spinel.exe.old" del /F /Q "%DEST%\spinel.exe.old" >nul 2>&1
+if exist "%DEST%\spinel.exe" move /Y "%DEST%\spinel.exe" "%DEST%\spinel.exe.old" >nul 2>&1
 copy /Y spinel.exe "%DEST%\spinel.exe" >nul
+if %ERRORLEVEL% NEQ 0 (
+    echo [ERROR] Failed to copy spinel.exe to %DEST%
+    popd
+    exit /b 1
+)
+if exist "%DEST%\spinel.exe.old" del /F /Q "%DEST%\spinel.exe.old" >nul 2>&1
 copy /Y worker\SpinelWorker.java "%DEST%\worker\SpinelWorker.java" >nul
 copy /Y worker\SpinelTestRunner.java "%DEST%\worker\SpinelTestRunner.java" >nul
 if exist worker\*.class copy /Y worker\*.class "%DEST%\worker\" >nul
