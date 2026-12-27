@@ -255,19 +255,68 @@ gradle.projectsEvaluated {
                     } catch (_: Throwable) {}
                 }
 
+                // Infer active variant source root directories from resolved sources
+                // so spinel can live-scan for added/renamed/deleted files without re-extracting.
+                val sourceDirs = mutableSetOf<String>()
+                val projDirNorm = p.projectDir.absolutePath.replace('\\', '/').trimEnd('/') + "/src/"
+                for (srcPath in sources) {
+                    val norm = srcPath.replace('\\', '/')
+                    if (norm.startsWith(projDirNorm, ignoreCase = true)) {
+                        val rel = norm.substring(projDirNorm.length)
+                        val segs = rel.split('/')
+                        if (segs.size >= 2 && (segs[1].equals("java", true) || segs[1].equals("kotlin", true))) {
+                            val rootDir = File(p.projectDir, "src/${segs[0]}/${segs[1]}")
+                            if (rootDir.isDirectory) sourceDirs.add(rootDir.absolutePath)
+                        }
+                    }
+                }
+
                 // Generic custom producer task discovery (zero project-specific porting):
                 // Inspect dependencies of compileTask & runTask and export any custom producer task
                 // with declared outputs as "taskPath|out1|out2|..." so spinel runs it automatically
                 // ONLY when one of its outputs is missing on disk.
                 val prepTasks = mutableListOf<String>()
                 val prepSeen = mutableSetOf<String>()
+                val customTasks = mutableListOf<String>()
+                val customSeen = mutableSetOf<String>()
+                fun cleanField(s: String?): String =
+                    (s ?: "").replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim()
                 fun isStandardBuildTask(name: String): Boolean {
                     val l = name.lowercase()
                     return l.startsWith("compile") || l.startsWith("classes") || l == "jar" ||
+                        l.startsWith("bundlelib") ||
                         (l.endsWith("jar") && !l.contains("patch") && !l.contains("strip")) ||
                         l.startsWith("process") || l.contains("processresources") || l.startsWith("check") || l.startsWith("test") ||
                         (l.startsWith("generate") && l.endsWith("interface")) ||
                         l.startsWith("generatemr") || l.startsWith("ksp") || l.startsWith("kapt")
+                }
+                fun isBuiltinPlumbingTask(task: org.gradle.api.Task): Boolean {
+                    val n = task.name
+                    val l = n.lowercase()
+                    if (l.startsWith("exportspinel") || l == "build" || l == "clean" || l == "check" ||
+                        l == "assemble" || l == "classes" || l == "testclasses" || l == "jar" ||
+                        l == "run" || l == "desktoprun" || l == "runjvm" || l == "help" || l == "tasks" ||
+                        l == "projects" || l == "properties" || l == "dependencies" || l == "dependencyinsight" ||
+                        l == "buildenvironment" || l == "components" || l == "dependentcomponents" || l == "model" ||
+                        l == "outgoingvariants" || l == "resolvableconfigurations" || l == "javatoolchains" ||
+                        l == "updatedaemonjvm" || l == "wrapper" || l == "init" || l == "preparekotlinbuildscriptmodel" ||
+                        l == "distzip" || l == "disttar" || l == "installdist" || l == "startscripts" ||
+                        l.contains("processresources") || l.startsWith("compile") || l.startsWith("assemble") ||
+                        l.startsWith("publish") || l.startsWith("sign") || l.startsWith("generatemetadata") ||
+                        l.startsWith("generatepom") || l.startsWith("test") || l.startsWith("ksp") || l.startsWith("kapt")
+                    ) return true
+                    val cn = task.javaClass.name.removeSuffix("_Decorated")
+                    val builtinPrefixes = listOf(
+                        "com.android.build.", "org.jetbrains.kotlin.", "org.gradle.api.tasks.diagnostics.",
+                        "org.gradle.buildinit.", "org.gradle.api.tasks.wrapper.", "org.gradle.api.tasks.compile.",
+                        "org.gradle.api.tasks.testing.", "org.gradle.api.tasks.javadoc.", "org.gradle.language.",
+                        "org.gradle.api.plugins.", "org.gradle.api.publish.", "org.gradle.plugins.signing.",
+                        "org.gradle.jvm.toolchain.", "org.gradle.buildconfiguration.",
+                        "app.cash.sqldelight.", "dev.icerock.gradle.", "org.jetbrains.compose.",
+                        "com.google.devtools.ksp.", "org.jlleitschuh.gradle."
+                    )
+                    if (builtinPrefixes.any { cn.startsWith(it) }) return true
+                    return false
                 }
                 for (rt in listOfNotNull(compileTask, runTask)) {
                     try {
@@ -279,7 +328,30 @@ gradle.projectsEvaluated {
                             } catch (_: Throwable) { emptyList() }
                             if (outs.isNotEmpty()) {
                                 prepTasks.add(dep.path + "|" + outs.joinToString("|"))
+                                if (customSeen.add(dep.path)) {
+                                    customTasks.add(
+                                        listOf(dep.path, cleanField(dep.group), cleanField(dep.description), "prep", outs.joinToString("|"))
+                                            .joinToString("\t")
+                                    )
+                                }
                             }
+                        }
+                    } catch (_: Throwable) {}
+                }
+                // Also discover readable standalone custom tasks declared in this subproject
+                for (tName in p.tasks.names.sorted()) {
+                    try {
+                        val task = p.tasks.findByName(tName) ?: continue
+                        if (customSeen.contains(task.path)) continue
+                        if (isBuiltinPlumbingTask(task)) continue
+                        val outs = try {
+                            task.outputs.files.files.map { it.absolutePath }.distinct()
+                        } catch (_: Throwable) { emptyList() }
+                        if (customSeen.add(task.path)) {
+                            customTasks.add(
+                                listOf(task.path, cleanField(task.group), cleanField(task.description), "custom", outs.joinToString("|"))
+                                    .joinToString("\t")
+                            )
                         }
                     } catch (_: Throwable) {}
                 }
@@ -430,6 +502,8 @@ gradle.projectsEvaluated {
                     append("\"sqldelightTasks\":").append(jsonArray(sqldelightTasks.distinct().sorted())).append(",")
                     append("\"sqldelightDirs\":").append(jsonArray(sqldelightDirs.sorted())).append(",")
                     append("\"prepTasks\":").append(jsonArray(prepTasks.sorted())).append(",")
+                    append("\"customTasks\":").append(jsonArray(customTasks.sorted())).append(",")
+                    append("\"sourceDirs\":").append(jsonArray(sourceDirs.sorted())).append(",")
                     append("\"deps\":").append(jsonArray(depModules.sorted())).append(",")
                     append("\"sources\":").append(jsonArray(sources.sorted())).append(",")
                     append("\"commonSources\":").append(jsonArray(commonSources.sorted())).append(",")
@@ -467,10 +541,36 @@ gradle.projectsEvaluated {
                 if (bf.isFile) buildFiles.add(bf.absolutePath)
             }
 
+            val rootCustomTasks = mutableListOf<String>()
+            val rootSkip = setOf(
+                "exportspinelgraph", "build", "clean", "check", "assemble", "help", "tasks",
+                "projects", "properties", "dependencies", "dependencyinsight", "buildenvironment",
+                "components", "dependentcomponents", "model", "outgoingvariants",
+                "resolvableconfigurations", "javatoolchains", "updatedaemonjvm", "wrapper", "init",
+                "preparekotlinbuildscriptmodel"
+            )
+            for (tName in rootProj.tasks.names.sorted()) {
+                try {
+                    val l = tName.lowercase()
+                    if (l in rootSkip || l.startsWith("exportspinel")) continue
+                    val task = rootProj.tasks.findByName(tName) ?: continue
+                    val cn = task.javaClass.name.removeSuffix("_Decorated")
+                    if (cn.startsWith("com.android.build.") || cn.startsWith("org.jetbrains.kotlin.") ||
+                        cn.startsWith("org.gradle.api.tasks.diagnostics.") || cn.startsWith("org.gradle.buildinit.") ||
+                        cn.startsWith("org.gradle.api.tasks.wrapper.") || cn.startsWith("org.gradle.api.plugins.") ||
+                        cn.startsWith("org.gradle.jvm.toolchain.") || cn.startsWith("org.gradle.buildconfiguration.")) continue
+                    val grp = (task.group ?: "").replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim()
+                    val desc = (task.description ?: "").replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim()
+                    val outs = try { task.outputs.files.files.map { it.absolutePath }.distinct() } catch (_: Throwable) { emptyList() }
+                    rootCustomTasks.add(listOf(task.path, grp, desc, "custom", outs.joinToString("|")).joinToString("\t"))
+                } catch (_: Throwable) {}
+            }
+
             val fullJson = buildString {
                 append("{\n")
                 append("  \"rootDir\": ").append(jsonEscape(rootDir.absolutePath)).append(",\n")
                 append("  \"graphDeps\": ").append(jsonArray(buildFiles.distinct().sorted())).append(",\n")
+                append("  \"rootCustomTasks\": ").append(jsonArray(rootCustomTasks.sorted())).append(",\n")
                 append("  \"modules\": [\n    ")
                 append(modulesJson.joinToString(",\n    "))
                 append("\n  ]\n}\n")

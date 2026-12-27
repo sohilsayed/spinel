@@ -353,6 +353,167 @@ static std::vector<std::string> find_sqldelight_kt_sources(const std::string& bu
     return out;
 }
 
+// Live-scan active variant source root directories and drop any deleted/renamed
+// cached paths so adding, renaming, or deleting .kt/.java files never causes
+// FileNotFoundException or requires re-running `spinel extract`.
+static std::vector<std::string> discover_live_sources(
+    const std::string& mod_dir,
+    const std::vector<std::string>& explicit_source_dirs,
+    const std::vector<std::string>& cached_sources) {
+    std::set<std::string> roots_norm;
+    std::vector<fs::path> roots;
+    auto add_root = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!fs::is_directory(p, ec)) return;
+        std::string key = spinel::normalize_path_cmp(p.string());
+        if (roots_norm.insert(key).second) roots.push_back(p);
+    };
+    for (const auto& d : explicit_source_dirs) add_root(fs::path(d));
+
+    // Also infer <mod_dir>/src/<sourceSet>/(java|kotlin) from cached_sources
+    // so existing build-graph.json files benefit immediately without re-extracting.
+    std::string mod_src_prefix = spinel::normalize_path_cmp(mod_dir, true);
+    if (!mod_src_prefix.empty() && mod_src_prefix.back() != '/') mod_src_prefix += '/';
+    mod_src_prefix += "src/";
+    for (const auto& s : cached_sources) {
+        std::string norm = spinel::normalize_path_cmp(s, true);
+        if (norm.size() > mod_src_prefix.size() &&
+            norm.compare(0, mod_src_prefix.size(), mod_src_prefix) == 0) {
+            std::string rel = norm.substr(mod_src_prefix.size());
+            size_t slash1 = rel.find('/');
+            if (slash1 != std::string::npos) {
+                size_t slash2 = rel.find('/', slash1 + 1);
+                if (slash2 != std::string::npos) {
+                    std::string set_name = rel.substr(0, slash1);
+                    std::string lang = rel.substr(slash1 + 1, slash2 - slash1 - 1);
+                    if (lang == "java" || lang == "kotlin") {
+                        add_root(fs::path(mod_dir) / "src" / set_name / lang);
+                    }
+                }
+            }
+        }
+    }
+
+    std::map<std::string, std::string> by_norm;
+    std::error_code ec;
+    // Keep only cached sources that still exist on disk
+    for (const auto& s : cached_sources) {
+        if (fs::is_regular_file(s, ec)) {
+            by_norm[spinel::normalize_path_cmp(s)] = s;
+        }
+    }
+    // Merge live-scanned .kt / .java files from active source roots
+    for (const auto& r : roots) {
+        for (const auto& entry : fs::recursive_directory_iterator(r, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ext = entry.path().extension().string();
+            if (ext == ".kt" || ext == ".java") {
+                std::string p = entry.path().string();
+                std::string key = spinel::normalize_path_cmp(p);
+                if (!by_norm.count(key)) by_norm[key] = p;
+            }
+        }
+    }
+    std::vector<std::string> out;
+    out.reserve(by_norm.size());
+    for (auto& [_, p] : by_norm) out.push_back(std::move(p));
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+struct DiscoveredGradleTask {
+    std::string mod_path;
+    std::string path;
+    std::string group;
+    std::string description;
+    std::string kind; // "prep" or "custom"
+    std::vector<std::string> outputs;
+};
+
+static std::vector<std::string> split_delim(const std::string& s, char sep) {
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t next = s.find(sep, pos);
+        if (next == std::string::npos) {
+            parts.push_back(s.substr(pos));
+            break;
+        }
+        parts.push_back(s.substr(pos, next - pos));
+        pos = next + 1;
+    }
+    return parts;
+}
+
+static bool task_outputs_present(const std::vector<std::string>& outputs, std::string* first_missing = nullptr) {
+    std::error_code ec;
+    for (const auto& o : outputs) {
+        if (o.empty()) continue;
+        if (!fs::exists(o, ec)) {
+            if (first_missing) *first_missing = o;
+            return false;
+        }
+        if (fs::is_directory(o, ec) && fs::is_empty(o, ec)) {
+            if (first_missing) *first_missing = o + " (empty dir)";
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<DiscoveredGradleTask> collect_discovered_tasks(const spinel::JsonVal& root, const std::string& mod_filter = "") {
+    std::vector<DiscoveredGradleTask> out;
+    std::set<std::string> seen;
+    auto add_custom_entry = [&](const std::string& mod_p, const std::string& spec) {
+        auto f = split_delim(spec, '\t');
+        if (f.empty() || f[0].empty()) return;
+        if (!seen.insert(f[0]).second) return;
+        DiscoveredGradleTask t;
+        t.mod_path = mod_p;
+        t.path = f[0];
+        if (f.size() > 1) t.group = f[1];
+        if (f.size() > 2) t.description = f[2];
+        t.kind = (f.size() > 3 && !f[3].empty()) ? f[3] : "custom";
+        if (f.size() > 4 && !f[4].empty()) {
+            for (const auto& o : split_delim(f[4], '|')) {
+                if (!o.empty()) t.outputs.push_back(o);
+            }
+        }
+        out.push_back(std::move(t));
+    };
+    if (mod_filter.empty() || mod_filter == ":") {
+        for (const auto& spec : spinel::to_str_vec_opt(root, "rootCustomTasks")) {
+            add_custom_entry(":", spec);
+        }
+    }
+    const spinel::JsonVal* mods_arr = root.get("modules");
+    if (mods_arr && mods_arr->type == spinel::JsonVal::ARR) {
+        for (const auto& mv : mods_arr->arr) {
+            std::string mp = mv.get_str("path");
+            if (!mod_filter.empty() && mp != mod_filter) continue;
+            auto ct = spinel::to_str_vec_opt(mv, "customTasks");
+            for (const auto& spec : ct) add_custom_entry(mp, spec);
+            // Fallback for older build-graph.json that only has prepTasks
+            for (const auto& spec : spinel::to_str_vec_opt(mv, "prepTasks")) {
+                auto parts = split_delim(spec, '|');
+                if (parts.empty() || parts[0].empty()) continue;
+                if (parts[0].find("ProcessResources") != std::string::npos ||
+                    parts[0].find("bundleLibCompileToJar") != std::string::npos) continue;
+                if (!seen.insert(parts[0]).second) continue;
+                DiscoveredGradleTask t;
+                t.mod_path = mp;
+                t.path = parts[0];
+                t.kind = "prep";
+                for (size_t i = 1; i < parts.size(); ++i) {
+                    if (!parts[i].empty()) t.outputs.push_back(parts[i]);
+                }
+                out.push_back(std::move(t));
+            }
+        }
+    }
+    return out;
+}
+
 struct RpcResult {
     int code = -1;
     long worker_ms = 0;
@@ -502,7 +663,7 @@ struct Module {
     std::vector<std::string> deps, sources, common_sources, java_sources, classpath, runtime_classpath, run_jvm_args, pluginClasspath, args;
     std::vector<std::string> test_sources, test_classpath, test_runtime_classpath, test_plugin_classpath, test_args;
     std::vector<std::string> res_dirs, assets_dirs, aidl_dirs, build_config_fields;
-    std::vector<std::string> sqldelight_tasks, sqldelight_dirs, prep_tasks;
+    std::vector<std::string> sqldelight_tasks, sqldelight_dirs, prep_tasks, custom_tasks, source_dirs;
 };
 
 static std::string infer_build_dir(const std::string& mod_dir, const std::string& explicit_bd, const std::vector<std::string>& args) {
@@ -725,7 +886,10 @@ int main(int argc, char** argv) {
         else if (sub == "stop" || sub == "shutdown") { shutdown_only = true; }
         else if (sub == "clean") { clean_only = true; }
         else if (sub == "extract") { extract_only = true; }
-        else if (sub == "tasks") { list_tasks = true; }
+        else if (sub == "tasks") {
+            list_tasks = true;
+            if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
+        }
         else if (sub == "help") { show_help = true; }
         else if (sub == "build") {
             include_deps = true;
@@ -840,8 +1004,8 @@ int main(int argc, char** argv) {
                   << "  spinel watch [module]     Watch sources and incrementally recompile on save\n"
                   << "  spinel apk [:app]         Build signed debug APK (8-bucket DEX + auto-discovered inputs)\n"
                   << "  spinel run [:app|:desk]   Build & launch Android APK (adb) or JVM desktop app (mainClass)\n"
-                  << "  spinel tasks              List custom build tasks from spinel.tasks.json\n"
-                  << "  spinel <task-name>        Run a custom build task from spinel.tasks.json\n"
+                  << "  spinel tasks [module]     List readable custom tasks (spinel.tasks.json + Gradle)\n"
+                  << "  spinel <task|:mod:task>   Run a custom task (local or auto-delegated to Gradle)\n"
                   << "  spinel clean [--all]      Clean .spinel/out (--all also clears graph & dex-cache)\n"
                   << "  spinel extract [-P...]    Re-extract .spinel/build-graph.json from Gradle\n"
                   << "  spinel status             Show persistent SpinelWorker status\n"
@@ -882,26 +1046,150 @@ int main(int argc, char** argv) {
 
     fs::path proj_root = spinel::find_project_root();
 
-    // Custom tasks (`spinel tasks` / `spinel <custom-task>` from spinel.tasks.json or .spinel/tasks.json)
+    // Custom tasks (`spinel tasks [module]` / `spinel <task|:mod:task>`):
+    // Supports both spinel.tasks.json and auto-discovered Gradle custom commands.
     if (list_tasks || !custom_task_name.empty()) {
         fs::path task_root = !proj_root.empty() ? proj_root : fs::current_path();
         auto reg = spinel::load_tasks_registry(task_root);
+        fs::path gpath = !graph_path.empty() ? fs::path(graph_path)
+                       : (!proj_root.empty() ? (proj_root / ".spinel" / "build-graph.json") : fs::path());
+
+        auto load_graph_tasks = [&](std::vector<DiscoveredGradleTask>& out_tasks) {
+            if (gpath.empty()) return;
+            if (!fs::is_regular_file(gpath) && !no_autoextract && !proj_root.empty()) {
+                auto props = spinel::resolve_extract_props(proj_root, gpath, only_module, extra_gradle_props);
+                spinel::auto_extract_graph(proj_root, get_exe_dir(), gpath, props);
+            }
+            if (!fs::is_regular_file(gpath)) return;
+            std::ifstream gf(gpath);
+            if (!gf) return;
+            std::ostringstream gss;
+            gss << gf.rdbuf();
+            std::string gstr = gss.str();
+            spinel::JsonParser jp{gstr};
+            spinel::JsonVal root = jp.parse();
+            if (jp.ok && root.type == spinel::JsonVal::OBJ) {
+                out_tasks = collect_discovered_tasks(root, list_tasks ? only_module : "");
+            }
+        };
+
         if (list_tasks) {
-            if (reg.tasks.empty()) {
-                std::cout << "[spinel] No custom tasks found (create spinel.tasks.json or .spinel/tasks.json).\n";
-            } else {
-                std::cout << "[spinel] Custom tasks in " << reg.source_file.string() << ":\n";
+            bool any_printed = false;
+            if (!reg.tasks.empty()) {
+                any_printed = true;
+                std::cout << "[spinel] Local tasks in " << reg.source_file.string() << ":\n";
                 for (const auto& [name, t] : reg.tasks) {
                     std::cout << "  " << name;
                     if (!t.description.empty()) std::cout << "  - " << t.description;
                     std::cout << "\n";
                 }
+                std::cout << "\n";
+            }
+            std::vector<DiscoveredGradleTask> gtasks;
+            load_graph_tasks(gtasks);
+            if (!gtasks.empty()) {
+                any_printed = true;
+                std::cout << "[spinel] Discovered Gradle custom tasks (" << gtasks.size() << "):\n";
+                std::string cur_mod;
+                for (const auto& gt : gtasks) {
+                    if (gt.mod_path != cur_mod) {
+                        cur_mod = gt.mod_path;
+                        std::cout << "\n  Module " << (cur_mod == ":" ? "(root)" : cur_mod) << ":\n";
+                    }
+                    std::string tag = (gt.kind == "prep") ? "[auto-prep]" : "[custom]   ";
+                    std::string status;
+                    if (!gt.outputs.empty()) {
+                        status = task_outputs_present(gt.outputs) ? " [OK]" : " [MISSING]";
+                    }
+                    std::cout << "    " << tag << " " << gt.path << status;
+                    if (!gt.description.empty()) std::cout << "  - " << gt.description;
+                    else if (!gt.group.empty()) std::cout << "  (" << gt.group << ")";
+                    std::cout << "\n";
+                    for (const auto& o : gt.outputs) {
+                        std::cout << "               out: " << o << "\n";
+                    }
+                }
+                std::cout << "\nRun any task with: spinel <task-path>  (e.g. spinel " << gtasks.front().path << ")\n";
+            }
+            if (!any_printed) {
+                std::cout << "[spinel] No custom tasks found (add spinel.tasks.json or run inside a Gradle project).\n";
             }
 #ifdef _WIN32
             WSACleanup();
 #endif
             return 0;
         }
+
+        // First check local spinel.tasks.json
+        if (reg.tasks.count(custom_task_name)) {
+            fs::path task_out = !out_str.empty() ? fs::absolute(out_str) : (task_root / ".spinel" / "out");
+            std::set<std::string> done, visiting;
+            int trc = spinel::run_custom_task(reg, custom_task_name, task_root, task_out, argv[0], done, visiting, force_repackage);
+#ifdef _WIN32
+            WSACleanup();
+#endif
+            return trc;
+        }
+
+        // Otherwise auto-delegate Gradle task paths (e.g. `:desktop:app:patchWorkJvm` or short name `patchWorkJvm`)
+        if (!proj_root.empty()) {
+            std::string resolved_gradle_task;
+            if (!custom_task_name.empty() && custom_task_name[0] == ':') {
+                resolved_gradle_task = custom_task_name;
+            } else {
+                std::vector<DiscoveredGradleTask> gtasks;
+                load_graph_tasks(gtasks);
+                std::vector<std::string> matches;
+                for (const auto& gt : gtasks) {
+                    size_t last_colon = gt.path.rfind(':');
+                    std::string short_name = (last_colon == std::string::npos) ? gt.path : gt.path.substr(last_colon + 1);
+                    if (gt.path == custom_task_name || short_name == custom_task_name) {
+                        matches.push_back(gt.path);
+                    }
+                }
+                if (matches.size() == 1) {
+                    resolved_gradle_task = matches.front();
+                } else if (matches.size() > 1) {
+                    std::cerr << "[spinel] Ambiguous task '" << custom_task_name << "'. Matching Gradle tasks:\n";
+                    for (const auto& m : matches) std::cerr << "  " << m << "\n";
+                    std::cerr << "Specify the full task path (e.g. spinel " << matches.front() << ").\n";
+#ifdef _WIN32
+                    WSACleanup();
+#endif
+                    return 2;
+                }
+            }
+            if (!resolved_gradle_task.empty()) {
+#ifdef _WIN32
+                fs::path gradlew = proj_root / "gradlew.bat";
+#else
+                fs::path gradlew = proj_root / "gradlew";
+#endif
+                if (!fs::is_regular_file(gradlew)) {
+                    std::cerr << "[spinel] ERROR: Gradle wrapper not found at " << gradlew.string() << "\n";
+#ifdef _WIN32
+                    WSACleanup();
+#endif
+                    return 2;
+                }
+                std::string mod_hint;
+                size_t lc = resolved_gradle_task.rfind(':');
+                if (lc != std::string::npos && lc > 0) mod_hint = resolved_gradle_task.substr(0, lc);
+                auto props = spinel::resolve_extract_props(proj_root, gpath, mod_hint, extra_gradle_props);
+                std::vector<std::string> gargs = {"--project-dir", proj_root.string(), "--no-daemon"};
+                for (const auto& p : props) gargs.push_back(p);
+                gargs.push_back(resolved_gradle_task);
+                std::cout << "[spinel] Running Gradle task: " << gradlew.filename().string();
+                for (const auto& a : gargs) std::cout << " " << a;
+                std::cout << "\n";
+                int grc = spinel::run_process(gradlew.string(), gargs, false);
+#ifdef _WIN32
+                WSACleanup();
+#endif
+                return grc;
+            }
+        }
+
         fs::path task_out = !out_str.empty() ? fs::absolute(out_str) : (task_root / ".spinel" / "out");
         std::set<std::string> done, visiting;
         int trc = spinel::run_custom_task(reg, custom_task_name, task_root, task_out, argv[0], done, visiting, force_repackage);
@@ -1092,6 +1380,8 @@ int main(int argc, char** argv) {
         m.sqldelight_tasks = spinel::to_str_vec_opt(mv, "sqldelightTasks");
         m.sqldelight_dirs = spinel::to_str_vec_opt(mv, "sqldelightDirs");
         m.prep_tasks = spinel::to_str_vec_opt(mv, "prepTasks");
+        m.custom_tasks = spinel::to_str_vec_opt(mv, "customTasks");
+        m.source_dirs = spinel::to_str_vec_opt(mv, "sourceDirs");
         m.deps = spinel::to_str_vec_opt(mv, "deps");
         m.sources = spinel::to_str_vec_opt(mv, "sources");
         m.common_sources = spinel::to_str_vec_opt(mv, "commonSources");
@@ -1252,8 +1542,22 @@ int main(int argc, char** argv) {
             mod_sibling_deps[mp] = std::vector<std::string>(sibling_compiled.begin(), sibling_compiled.end());
         }
 
+        // Live-scan active variant source roots & drop any deleted/renamed cached files
+        std::vector<std::string> live_srcs = discover_live_sources(m.dir, m.source_dirs, m.sources);
+
         // Built-in BuildConfig.java & AIDL fallback when Gradle generated sources don't exist yet (clean clones!)
-        std::vector<std::string> eff_java_sources = m.java_sources;
+        std::vector<std::string> eff_java_sources;
+        {
+            std::error_code ec;
+            for (const auto& j : m.java_sources) {
+                if (fs::is_regular_file(j, ec)) eff_java_sources.push_back(j);
+            }
+            for (const auto& s : live_srcs) {
+                if (spinel::ends_with_ci(s, ".java") && fs::is_regular_file(s, ec)) eff_java_sources.push_back(s);
+            }
+            std::sort(eff_java_sources.begin(), eff_java_sources.end());
+            eff_java_sources.erase(std::unique(eff_java_sources.begin(), eff_java_sources.end()), eff_java_sources.end());
+        }
         bool has_build_config = false;
         for (const auto& j : eff_java_sources) {
             if (fs::path(j).filename() == "BuildConfig.java") { has_build_config = true; break; }
@@ -1278,7 +1582,7 @@ int main(int argc, char** argv) {
 
         std::map<std::string, std::string> curr_manifest;
         curr_manifest["__CONFIG__"] = spinel::hash_vec_hex(final_cp) + ":" + spinel::hash_vec_hex(m.args);
-        std::vector<std::string> all_srcs = m.sources;
+        std::vector<std::string> all_srcs = std::move(live_srcs);
         all_srcs.insert(all_srcs.end(), sqld_kt.begin(), sqld_kt.end());
         all_srcs.insert(all_srcs.end(), eff_java_sources.begin(), eff_java_sources.end());
         std::sort(all_srcs.begin(), all_srcs.end());
@@ -1365,10 +1669,9 @@ int main(int argc, char** argv) {
                     if (!spinel::ends_with_ci(s, ".kt")) continue;
                     if (!first) fs_arg << ",";
                     first = false;
-                    bool is_common = !common_norm.empty()
-                        ? (common_norm.count(spinel::normalize_path_cmp(s)) > 0)
-                        : (spinel::path_starts_with_dir(s, m.dir) &&
-                           (s.find("/commonMain/") != std::string::npos || s.find("\\commonMain\\") != std::string::npos));
+                    bool is_common = (common_norm.count(spinel::normalize_path_cmp(s)) > 0) ||
+                        (spinel::path_starts_with_dir(s, m.dir) &&
+                         (s.find("/commonMain/") != std::string::npos || s.find("\\commonMain\\") != std::string::npos));
                     if (is_common)
                         fs_arg << "commonMain:" << s;
                     else
@@ -1419,36 +1722,21 @@ int main(int argc, char** argv) {
     // Auto-run any custom Gradle producer tasks whose declared outputs are missing on disk
     // (0 ms when outputs already exist; avoids porting project-specific buildSrc tasks).
     if (!proj_root.empty()) {
-        std::vector<std::string> missing_prep_tasks;
+        std::vector<std::pair<std::string, std::string>> missing_prep_tasks; // (task_path, missing_out)
         std::set<std::string> seen_prep;
         for (const auto& mp : topo.order) {
             if (!target_mods.empty() && !target_mods.count(mp)) continue;
             const Module& m = mods.at(mp);
             for (const auto& spec : m.prep_tasks) {
-                size_t bar = spec.find('|');
-                if (bar == std::string::npos || bar == 0) continue;
-                std::string task_path = spec.substr(0, bar);
-                if (task_path.find("ProcessResources") != std::string::npos) continue;
-                bool any_missing = false;
-                size_t pos = bar + 1;
-                while (pos <= spec.size()) {
-                    size_t next_bar = spec.find('|', pos);
-                    std::string out_p = (next_bar == std::string::npos) ? spec.substr(pos) : spec.substr(pos, next_bar - pos);
-                    if (!out_p.empty()) {
-                        if (!fs::exists(out_p)) {
-                            any_missing = true;
-                            break;
-                        }
-                        if (fs::is_directory(out_p) && fs::is_empty(out_p)) {
-                            any_missing = true;
-                            break;
-                        }
-                    }
-                    if (next_bar == std::string::npos) break;
-                    pos = next_bar + 1;
-                }
-                if (any_missing && seen_prep.insert(task_path).second) {
-                    missing_prep_tasks.push_back(task_path);
+                auto parts = split_delim(spec, '|');
+                if (parts.size() < 2 || parts[0].empty()) continue;
+                std::string task_path = parts[0];
+                if (task_path.find("ProcessResources") != std::string::npos ||
+                    task_path.find("bundleLibCompileToJar") != std::string::npos) continue;
+                std::vector<std::string> outs(parts.begin() + 1, parts.end());
+                std::string first_missing;
+                if (!task_outputs_present(outs, &first_missing) && seen_prep.insert(task_path).second) {
+                    missing_prep_tasks.emplace_back(task_path, first_missing);
                 }
             }
         }
@@ -1461,9 +1749,15 @@ int main(int argc, char** argv) {
             if (fs::is_regular_file(gradlew)) {
                 std::vector<std::string> gargs = {"--project-dir", proj_root.string(), "--no-daemon"};
                 for (const auto& prop : resolved_extract_props) gargs.push_back(prop);
-                for (const auto& t : missing_prep_tasks) gargs.push_back(t);
-                std::cout << "[spinel] Missing custom task outputs -> running " << missing_prep_tasks.size()
-                          << " Gradle prep task(s) automatically...\n";
+                for (const auto& [t, _] : missing_prep_tasks) gargs.push_back(t);
+                std::cout << "[spinel] Auto-running " << missing_prep_tasks.size()
+                          << " custom Gradle prep task(s) due to missing outputs:\n";
+                for (const auto& [t, mo] : missing_prep_tasks) {
+                    std::cout << "  - " << t << " (missing: " << mo << ")\n";
+                }
+                std::cout << "[spinel] Command: " << gradlew.filename().string();
+                for (const auto& a : gargs) std::cout << " " << a;
+                std::cout << "\n";
                 int prc = spinel::run_process(gradlew.string(), gargs, false);
                 if (prc != 0) {
                     std::cerr << "[spinel] ERROR: prep tasks failed (exit=" << prc << ")\n";
