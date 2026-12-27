@@ -1869,7 +1869,13 @@ int main(int argc, char** argv) {
                 std::cout << "[spinel] D8 APP MERGE: up-to-date\n";
             } else {
             auto bucket_for = [](const std::string& rel) -> int {
-                uint64_t h = spinel::fnv_bytes(14695981039346656037ULL, rel.data(), rel.size());
+                // Hash by outer class name (strip "$..." nested suffix) so an outer class and
+                // all its inner/nested classes always merge in the same D8 bucket, preventing
+                // D8 synthetic lambdas (Foo$0, Foo$1) from colliding with real nested classes.
+                size_t slash = rel.find_last_of('/');
+                size_t dollar = rel.find('$', (slash == std::string::npos) ? 0 : slash + 1);
+                std::string outer = (dollar == std::string::npos) ? rel : rel.substr(0, dollar);
+                uint64_t h = spinel::fnv_bytes(14695981039346656037ULL, outer.data(), outer.size());
                 return static_cast<int>(h % NUM_BUCKETS);
             };
 
