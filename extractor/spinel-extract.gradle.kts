@@ -295,18 +295,56 @@ gradle.projectsEvaluated {
                         l.startsWith("generatemr") || l.startsWith("ksp") || l.startsWith("kapt")
                 }
                 fun dependsTransitivelyOnCompile(task: org.gradle.api.Task): Boolean {
+                    // Walk task.dependsOn locally without calling taskDependencies.getDependencies(),
+                    // which can deadlock Gradle 9's BuildScopedTaskResolver during task execution.
                     val visited = HashSet<String>()
                     val queue = ArrayDeque<org.gradle.api.Task>()
+                    val localPrefix = if (p.path == ":") ":" else p.path + ":"
+                    fun isCompileName(n: String): Boolean {
+                        val simple = n.substringAfterLast(':')
+                        val l = simple.lowercase()
+                        return n == compileTask.path || simple == compileTask.name ||
+                            l.startsWith("compile") || l == "classes" || l.endsWith("classes")
+                    }
+                    fun enqueueItem(item: Any?, outFound: BooleanArray) {
+                        when (item) {
+                            null -> {}
+                            is org.gradle.api.Task -> {
+                                if (isCompileName(item.path)) { outFound[0] = true; return }
+                                if (item.project === p && !visited.contains(item.path)) queue.add(item)
+                            }
+                            is org.gradle.api.tasks.TaskProvider<*> -> {
+                                if (isCompileName(item.name)) { outFound[0] = true; return }
+                                val resolved = try { p.tasks.findByName(item.name) } catch (_: Throwable) { null }
+                                if (resolved != null && !visited.contains(resolved.path)) queue.add(resolved)
+                            }
+                            is CharSequence -> {
+                                val s = item.toString()
+                                if (isCompileName(s)) { outFound[0] = true; return }
+                                val localName = when {
+                                    !s.contains(':') -> s
+                                    s.startsWith(localPrefix) -> s.removePrefix(localPrefix)
+                                    else -> null
+                                }
+                                if (localName != null && !localName.contains(':')) {
+                                    val resolved = try { p.tasks.findByName(localName) } catch (_: Throwable) { null }
+                                    if (resolved != null && !visited.contains(resolved.path)) queue.add(resolved)
+                                }
+                            }
+                            is Iterable<*> -> item.forEach { if (!outFound[0]) enqueueItem(it, outFound) }
+                            is Array<*> -> item.forEach { if (!outFound[0]) enqueueItem(it, outFound) }
+                        }
+                    }
+                    val found = booleanArrayOf(false)
                     queue.add(task)
-                    while (queue.isNotEmpty() && visited.size < 500) {
+                    while (queue.isNotEmpty() && visited.size < 200) {
                         val cur = queue.removeFirst()
                         if (!visited.add(cur.path)) continue
-                        if (cur.path == compileTask.path || cur.name.lowercase().startsWith("compile")) {
-                            return true
-                        }
+                        if (isCompileName(cur.path)) return true
                         try {
-                            for (d in cur.taskDependencies.getDependencies(cur)) {
-                                if (!visited.contains(d.path)) queue.add(d)
+                            for (rawDep in cur.dependsOn) {
+                                enqueueItem(rawDep, found)
+                                if (found[0]) return true
                             }
                         } catch (_: Throwable) {}
                     }
