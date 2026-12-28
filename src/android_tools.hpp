@@ -152,25 +152,32 @@ inline fs::path ensure_worker_compiled(
     const char* cp_sep
 ) {
     fs::path worker_src = find_bundled_file(exe_dir, "worker/SpinelWorker.java");
+    fs::path resolver_src = find_bundled_file(exe_dir, "worker/AndroidStubResolver.java");
+    auto worker_uptodate = [&](const fs::path& dir) -> bool {
+        fs::path cls = dir / "SpinelWorker.class";
+        if (!fs::is_regular_file(cls)) return false;
+        if (!resolver_src.empty() && !fs::is_regular_file(dir / "AndroidStubResolver.class")) return false;
+        std::error_code ec;
+        auto cls_mt = fs::last_write_time(cls, ec);
+        if (ec) return false;
+        if (!worker_src.empty() && cls_mt < fs::last_write_time(worker_src, ec)) return false;
+        if (!resolver_src.empty()) {
+            auto rcls_mt = fs::last_write_time(dir / "AndroidStubResolver.class", ec);
+            if (ec || rcls_mt < fs::last_write_time(resolver_src, ec)) return false;
+        }
+        return true;
+    };
     // Check if precompiled SpinelWorker.class next to exe is already up-to-date
     for (const auto& cand : {exe_dir / "worker", fs::current_path() / "worker", exe_dir.parent_path() / "worker"}) {
-        fs::path cls = cand / "SpinelWorker.class";
-        if (fs::is_regular_file(cls)) {
-            if (worker_src.empty()) return cand;
-            std::error_code ec;
-            if (fs::last_write_time(cls, ec) >= fs::last_write_time(worker_src, ec)) {
-                return cand;
-            }
-        }
+        if (worker_uptodate(cand)) return cand;
     }
     if (worker_src.empty()) return {};
 
-    // Auto-compile SpinelWorker.java into cache_root/worker-classes
+    // Auto-compile SpinelWorker.java (+ AndroidStubResolver.java) into cache_root/worker-classes
     fs::path out_dir = cache_root / "worker-classes";
     fs::path cached_cls = out_dir / "SpinelWorker.class";
     std::error_code ec;
-    if (fs::is_regular_file(cached_cls) &&
-        fs::last_write_time(cached_cls, ec) >= fs::last_write_time(worker_src, ec)) {
+    if (worker_uptodate(out_dir)) {
         return out_dir;
     }
 
@@ -185,7 +192,9 @@ inline fs::path ensure_worker_compiled(
         cp += d8_jar;
     }
     std::cout << "[spinel] Auto-compiling SpinelWorker.java -> " << out_dir.string() << "...\n";
-    int rc = run_process("javac", {"-cp", cp, "-d", out_dir.string(), worker_src.string()}, false);
+    std::vector<std::string> jc_args = {"-cp", cp, "-d", out_dir.string(), worker_src.string()};
+    if (!resolver_src.empty()) jc_args.push_back(resolver_src.string());
+    int rc = run_process("javac", jc_args, false);
     if (rc != 0 || !fs::is_regular_file(cached_cls)) {
         std::cerr << "[spinel] ERROR: failed to auto-compile SpinelWorker.java (exit=" << rc << ")\n";
         return {};
@@ -350,6 +359,58 @@ struct NdkResult {
     std::string so_dir;
 };
 
+// Collect the CMake project's source directory plus any external `add_subdirectory(...)`
+// source roots (e.g. `add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../../foo" foo)`)
+// that live outside `src_dir` so edits there trigger incremental NDK rebuilds.
+inline std::vector<fs::path> collect_cmake_source_dirs(const std::string& cmake_file) {
+    std::vector<fs::path> roots;
+    if (cmake_file.empty() || !fs::is_regular_file(cmake_file)) return roots;
+    std::error_code ec;
+    fs::path src_dir = fs::weakly_canonical(fs::path(cmake_file).parent_path(), ec);
+    if (ec) src_dir = fs::path(cmake_file).parent_path();
+    roots.push_back(src_dir);
+
+    std::ifstream in(cmake_file);
+    std::string line;
+    while (std::getline(in, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        auto pos = line.find("add_subdirectory(");
+        if (pos == std::string::npos) continue;
+        pos += 17;
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+        std::string arg;
+        if (pos < line.size() && line[pos] == '"') {
+            auto end = line.find('"', pos + 1);
+            if (end != std::string::npos) arg = line.substr(pos + 1, end - pos - 1);
+        } else {
+            auto end = line.find_first_of(" \t)", pos);
+            if (end != std::string::npos) arg = line.substr(pos, end - pos);
+        }
+        if (arg.empty()) continue;
+        const std::string var = "${CMAKE_CURRENT_SOURCE_DIR}";
+        auto vpos = arg.find(var);
+        if (vpos != std::string::npos) {
+            arg.replace(vpos, var.size(), src_dir.string());
+        }
+        if (arg.find('$') != std::string::npos) continue;
+        fs::path sub(arg);
+        if (sub.is_relative()) sub = src_dir / sub;
+        sub = fs::weakly_canonical(sub, ec);
+        if (ec || !fs::is_directory(sub, ec)) continue;
+        // Skip if already inside src_dir (recursive walk of src_dir covers it).
+        std::string s_sub = sub.generic_string();
+        std::string s_root = src_dir.generic_string();
+        if (s_sub == s_root || (s_sub.size() > s_root.size() && s_sub.compare(0, s_root.size(), s_root) == 0 && s_sub[s_root.size()] == '/')) {
+            continue;
+        }
+        if (std::find(roots.begin(), roots.end(), sub) == roots.end()) {
+            roots.push_back(sub);
+        }
+    }
+    return roots;
+}
+
 inline NdkResult run_incremental_ndk(
     const std::string& sdk_dir,
     const std::string& cmake_file,
@@ -381,12 +442,22 @@ inline NdkResult run_incremental_ndk(
 
     std::map<std::string, std::string> curr;
     curr["__CMAKE__"] = hash_file_hex(cmake_file);
-    for (const auto& e : fs::recursive_directory_iterator(src_dir)) {
-        if (!e.is_regular_file()) continue;
-        std::string ext = e.path().extension().string();
-        if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
-            ext == ".h" || ext == ".hpp" || e.path().filename() == "CMakeLists.txt") {
-            curr[e.path().string()] = hash_file_hex(e.path().string());
+    for (const auto& scan_root : collect_cmake_source_dirs(cmake_file)) {
+        std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator(scan_root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (it->is_directory(ec)) {
+                auto fn = it->path().filename().string();
+                if (fn == ".git" || fn == "build" || fn == ".cxx" || fn == ".spinel" || fn == "third_party") {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            if (!it->is_regular_file(ec)) continue;
+            std::string ext = it->path().extension().string();
+            if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
+                ext == ".h" || ext == ".hpp" || it->path().filename() == "CMakeLists.txt") {
+                curr[it->path().string()] = hash_file_hex(it->path().string());
+            }
         }
     }
 

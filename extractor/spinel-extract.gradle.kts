@@ -250,7 +250,9 @@ gradle.projectsEvaluated {
                     } catch (_: Throwable) {}
                     try {
                         runTask.classpath.files.forEach { f ->
-                            if (f.exists() && !runtimeCp.contains(f.absolutePath)) runtimeCp.add(f.absolutePath)
+                            if ((f.exists() || f.name.endsWith(".jar", ignoreCase = true)) && !runtimeCp.contains(f.absolutePath)) {
+                                runtimeCp.add(f.absolutePath)
+                            }
                         }
                     } catch (_: Throwable) {}
                 }
@@ -272,23 +274,98 @@ gradle.projectsEvaluated {
                 }
 
                 // Generic custom producer task discovery (zero project-specific porting):
-                // Inspect dependencies of compileTask & runTask and export any custom producer task
-                // with declared outputs as "taskPath|out1|out2|..." so spinel runs it automatically
-                // ONLY when one of its outputs is missing on disk.
+                // - prepTasks: custom producer tasks that do NOT depend on compileTask (run before Spinel compiles if outputs missing)
+                // - postTasks: custom producer tasks on runTask that transitively depend on compileTask (run after Spinel compiles)
                 val prepTasks = mutableListOf<String>()
                 val prepSeen = mutableSetOf<String>()
+                val postTasks = mutableListOf<String>()
+                val postSeen = mutableSetOf<String>()
                 val customTasks = mutableListOf<String>()
                 val customSeen = mutableSetOf<String>()
+                var androidStubsJson = ""
                 fun cleanField(s: String?): String =
                     (s ?: "").replace('\t', ' ').replace('\r', ' ').replace('\n', ' ').trim()
                 fun isStandardBuildTask(name: String): Boolean {
                     val l = name.lowercase()
                     return l.startsWith("compile") || l.startsWith("classes") || l == "jar" ||
                         l.startsWith("bundlelib") ||
-                        (l.endsWith("jar") && !l.contains("patch") && !l.contains("strip")) ||
+                        (l.endsWith("jar") && !l.contains("patch") && !l.contains("strip") && !l.contains("stub") && !l.contains("resolve")) ||
                         l.startsWith("process") || l.contains("processresources") || l.startsWith("check") || l.startsWith("test") ||
                         (l.startsWith("generate") && l.endsWith("interface")) ||
                         l.startsWith("generatemr") || l.startsWith("ksp") || l.startsWith("kapt")
+                }
+                fun dependsTransitivelyOnCompile(task: org.gradle.api.Task): Boolean {
+                    val visited = HashSet<String>()
+                    val queue = ArrayDeque<org.gradle.api.Task>()
+                    queue.add(task)
+                    while (queue.isNotEmpty() && visited.size < 500) {
+                        val cur = queue.removeFirst()
+                        if (!visited.add(cur.path)) continue
+                        if (cur.path == compileTask.path || cur.name.lowercase().startsWith("compile")) {
+                            return true
+                        }
+                        try {
+                            for (d in cur.taskDependencies.getDependencies(cur)) {
+                                if (!visited.contains(d.path)) queue.add(d)
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    return false
+                }
+                fun resolveFileProp(obj: Any?): String {
+                    if (obj == null) return ""
+                    if (obj is File) return obj.absolutePath
+                    if (obj is String) return obj
+                    return try {
+                        val asFile = obj.javaClass.getMethod("getAsFile").invoke(obj)
+                        val v = asFile?.javaClass?.getMethod("getOrNull")?.invoke(asFile) as? File
+                        v?.absolutePath ?: ""
+                    } catch (_: Throwable) {
+                        try {
+                            val v = obj.javaClass.getMethod("getOrNull").invoke(obj)
+                            when (v) {
+                                is File -> v.absolutePath
+                                is String -> v
+                                else -> v?.toString() ?: ""
+                            }
+                        } catch (_: Throwable) { "" }
+                    }
+                }
+                fun tryExtractAndroidStubsFromTask(dep: org.gradle.api.Task) {
+                    if (androidStubsJson.isNotEmpty()) return
+                    try {
+                        val dc = dep.javaClass
+                        val ajMethod = dc.methods.firstOrNull { it.name == "getAndroidJar" && it.parameterCount == 0 } ?: return
+                        val ojMethod = dc.methods.firstOrNull { (it.name == "getOutputJar" || it.name == "getOutJar") && it.parameterCount == 0 } ?: return
+                        val aj = resolveFileProp(ajMethod.invoke(dep))
+                        val oj = resolveFileProp(ojMethod.invoke(dep))
+                        if (oj.isEmpty()) return
+                        val shims = mutableListOf<String>()
+                        try {
+                            val smMethod = dc.methods.firstOrNull { it.name == "getShimModules" && it.parameterCount == 0 }
+                            val smVal = smMethod?.invoke(dep)
+                            val smIter = if (smVal is Iterable<*>) smVal else try {
+                                smVal?.javaClass?.getMethod("getOrNull")?.invoke(smVal) as? Iterable<*>
+                            } catch (_: Throwable) { null }
+                            smIter?.forEach { item -> if (item != null) shims.add(item.toString()) }
+                        } catch (_: Throwable) {}
+                        var depthVal = 4
+                        try {
+                            val dm = dc.methods.firstOrNull { (it.name == "getDepth" || it.name == "getMaxDepth") && it.parameterCount == 0 }
+                            val dv = dm?.invoke(dep)
+                            val unwrapped = try { dv?.javaClass?.getMethod("getOrNull")?.invoke(dv) } catch (_: Throwable) { dv }
+                            if (unwrapped is Number && unwrapped.toInt() > 0) depthVal = unwrapped.toInt()
+                        } catch (_: Throwable) {}
+                        androidStubsJson = buildString {
+                            append("{")
+                            append("\"androidJar\":").append(jsonEscape(aj)).append(",")
+                            append("\"outputJar\":").append(jsonEscape(oj)).append(",")
+                            append("\"shimModules\":").append(jsonArray(shims)).append(",")
+                            append("\"depth\":").append(depthVal).append(",")
+                            append("\"logStubCalls\":false")
+                            append("}")
+                        }
+                    } catch (_: Throwable) {}
                 }
                 fun isBuiltinPlumbingTask(task: org.gradle.api.Task): Boolean {
                     val n = task.name
@@ -318,21 +395,61 @@ gradle.projectsEvaluated {
                     if (builtinPrefixes.any { cn.startsWith(it) }) return true
                     return false
                 }
+                // Optional explicit `ext["spinel.androidStubs"]` map convention
+                try {
+                    if (p.extensions.extraProperties.has("spinel.androidStubs")) {
+                        val cfg = p.extensions.extraProperties.get("spinel.androidStubs") as? Map<*, *>
+                        if (cfg != null) {
+                            val aj = resolveFileProp(cfg["androidJar"])
+                            val oj = resolveFileProp(cfg["outputJar"])
+                            val shims = (cfg["shimModules"] as? Iterable<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+                            val depthVal = (cfg["depth"] as? Number)?.toInt() ?: 4
+                            val logCalls = (cfg["logStubCalls"] as? Boolean) ?: false
+                            if (oj.isNotEmpty()) {
+                                androidStubsJson = buildString {
+                                    append("{")
+                                    append("\"androidJar\":").append(jsonEscape(aj)).append(",")
+                                    append("\"outputJar\":").append(jsonEscape(oj)).append(",")
+                                    append("\"shimModules\":").append(jsonArray(shims)).append(",")
+                                    append("\"depth\":").append(depthVal).append(",")
+                                    append("\"logStubCalls\":").append(logCalls)
+                                    append("}")
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+
                 for (rt in listOfNotNull(compileTask, runTask)) {
+                    val isRunRoot = (runTask != null && rt === runTask)
                     try {
                         for (dep in rt.taskDependencies.getDependencies(rt)) {
                             if (isStandardBuildTask(dep.name)) continue
-                            if (!prepSeen.add(dep.path)) continue
                             val outs = try {
                                 dep.outputs.files.files.map { it.absolutePath }.distinct()
                             } catch (_: Throwable) { emptyList() }
-                            if (outs.isNotEmpty()) {
-                                prepTasks.add(dep.path + "|" + outs.joinToString("|"))
-                                if (customSeen.add(dep.path)) {
-                                    customTasks.add(
-                                        listOf(dep.path, cleanField(dep.group), cleanField(dep.description), "prep", outs.joinToString("|"))
-                                            .joinToString("\t")
-                                    )
+                            if (outs.isEmpty()) continue
+                            val isPost = isRunRoot && dependsTransitivelyOnCompile(dep)
+                            if (isPost) {
+                                tryExtractAndroidStubsFromTask(dep)
+                                if (postSeen.add(dep.path)) {
+                                    postTasks.add(dep.path + "|" + outs.joinToString("|"))
+                                    if (customSeen.add(dep.path)) {
+                                        customTasks.add(
+                                            listOf(dep.path, cleanField(dep.group), cleanField(dep.description), "post", outs.joinToString("|"))
+                                                .joinToString("\t")
+                                        )
+                                    }
+                                }
+                            } else {
+                                if (prepSeen.add(dep.path)) {
+                                    prepTasks.add(dep.path + "|" + outs.joinToString("|"))
+                                    if (customSeen.add(dep.path)) {
+                                        customTasks.add(
+                                            listOf(dep.path, cleanField(dep.group), cleanField(dep.description), "prep", outs.joinToString("|"))
+                                                .joinToString("\t")
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -380,7 +497,9 @@ gradle.projectsEvaluated {
                         if (!rcfg.isCanBeResolved) continue
                         try {
                             rcfg.incoming.artifactView { isLenient = true }.files.forEach { f ->
-                                if (f.exists() && !runtimeCp.contains(f.absolutePath)) runtimeCp.add(f.absolutePath)
+                                if ((f.exists() || f.name.endsWith(".jar", ignoreCase = true)) && !runtimeCp.contains(f.absolutePath)) {
+                                    runtimeCp.add(f.absolutePath)
+                                }
                             }
                         } catch (_: Throwable) {}
                         if (runtimeCp.isNotEmpty()) break
@@ -397,7 +516,9 @@ gradle.projectsEvaluated {
                         if (!rcfg.isCanBeResolved) continue
                         try {
                             rcfg.incoming.artifactView { isLenient = true }.files.forEach { f ->
-                                if (f.exists() && !runtimeCp.contains(f.absolutePath)) runtimeCp.add(f.absolutePath)
+                                if ((f.exists() || f.name.endsWith(".jar", ignoreCase = true)) && !runtimeCp.contains(f.absolutePath)) {
+                                    runtimeCp.add(f.absolutePath)
+                                }
                             }
                         } catch (_: Throwable) {}
                         if (runtimeCp.isNotEmpty()) break
@@ -502,6 +623,10 @@ gradle.projectsEvaluated {
                     append("\"sqldelightTasks\":").append(jsonArray(sqldelightTasks.distinct().sorted())).append(",")
                     append("\"sqldelightDirs\":").append(jsonArray(sqldelightDirs.sorted())).append(",")
                     append("\"prepTasks\":").append(jsonArray(prepTasks.sorted())).append(",")
+                    append("\"postTasks\":").append(jsonArray(postTasks.sorted())).append(",")
+                    if (androidStubsJson.isNotEmpty()) {
+                        append("\"androidStubs\":").append(androidStubsJson).append(",")
+                    }
                     append("\"customTasks\":").append(jsonArray(customTasks.sorted())).append(",")
                     append("\"sourceDirs\":").append(jsonArray(sourceDirs.sorted())).append(",")
                     append("\"deps\":").append(jsonArray(depModules.sorted())).append(",")

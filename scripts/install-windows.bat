@@ -21,6 +21,7 @@ if %ERRORLEVEL% NEQ 0 (
 )
 if exist "%DEST%\spinel.exe.old" del /F /Q "%DEST%\spinel.exe.old" >nul 2>&1
 copy /Y worker\SpinelWorker.java "%DEST%\worker\SpinelWorker.java" >nul
+copy /Y worker\AndroidStubResolver.java "%DEST%\worker\AndroidStubResolver.java" >nul
 copy /Y worker\SpinelTestRunner.java "%DEST%\worker\SpinelTestRunner.java" >nul
 if exist worker\*.class copy /Y worker\*.class "%DEST%\worker\" >nul
 copy /Y extractor\spinel-extract.gradle.kts "%DEST%\extractor\spinel-extract.gradle.kts" >nul

@@ -152,6 +152,32 @@ static void test_custom_tasks() {
     fs::remove_all(tmp_dir, ec);
 }
 
+static void test_post_tasks_and_android_stubs_json() {
+    std::string input = R"({
+        "path": ":desktop:app",
+        "postTasks": [":desktop:app:resolveAndroidStubs|F:\\proj\\build\\android-stubs\\android-shims-resolved.jar"],
+        "androidStubs": {
+            "androidJar": "F:\\Sdk\\platforms\\android-36\\android.jar",
+            "outputJar": "F:\\proj\\build\\android-stubs\\android-shims-resolved.jar",
+            "shimModules": [":desktop:android-shims"],
+            "depth": 4,
+            "logStubCalls": true
+        }
+    })";
+    spinel::JsonParser p{input};
+    spinel::JsonVal v = p.parse();
+    CHECK(p.ok && v.type == spinel::JsonVal::OBJ, "androidStubs module json parses");
+    auto post = spinel::to_str_vec_opt(v, "postTasks");
+    CHECK(post.size() == 1 && post[0].find("resolveAndroidStubs") != std::string::npos, "postTasks parsed");
+    const auto* as = v.get("androidStubs");
+    CHECK(as && as->type == spinel::JsonVal::OBJ, "androidStubs object present");
+    CHECK(as->get_str("outputJar").find("android-shims-resolved.jar") != std::string::npos, "outputJar parsed");
+    auto shims = spinel::to_str_vec_opt(*as, "shimModules");
+    CHECK(shims.size() == 1 && shims[0] == ":desktop:android-shims", "shimModules parsed");
+    CHECK(as->get("depth") && static_cast<int>(as->get("depth")->num) == 4, "depth parsed");
+    CHECK(as->get("logStubCalls") && as->get("logStubCalls")->boolean == true, "logStubCalls parsed");
+}
+
 int main() {
     test_json_parser();
     test_path_matching();
@@ -159,6 +185,7 @@ int main() {
     test_win_quoting();
     test_hash_and_manifest();
     test_custom_tasks();
+    test_post_tasks_and_android_stubs_json();
     if (failures == 0) {
         std::cout << "[PASS] All spinel core tests passed!\n";
         return 0;

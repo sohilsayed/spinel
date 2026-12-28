@@ -663,7 +663,11 @@ struct Module {
     std::vector<std::string> deps, sources, common_sources, java_sources, classpath, runtime_classpath, run_jvm_args, pluginClasspath, args;
     std::vector<std::string> test_sources, test_classpath, test_runtime_classpath, test_plugin_classpath, test_args;
     std::vector<std::string> res_dirs, assets_dirs, aidl_dirs, build_config_fields;
-    std::vector<std::string> sqldelight_tasks, sqldelight_dirs, prep_tasks, custom_tasks, source_dirs;
+    std::vector<std::string> sqldelight_tasks, sqldelight_dirs, prep_tasks, post_tasks, custom_tasks, source_dirs;
+    std::string stubs_android_jar, stubs_output_jar;
+    std::vector<std::string> stubs_shim_modules;
+    int stubs_depth = 4;
+    bool stubs_log_calls = false;
 };
 
 static std::string infer_build_dir(const std::string& mod_dir, const std::string& explicit_bd, const std::vector<std::string>& args) {
@@ -777,20 +781,29 @@ static bool native_sources_newer(const std::string& cmake_file, const std::vecto
     if (cmake_file.empty() || !fs::is_regular_file(cmake_file)) return false;
     std::error_code ec;
     fs::file_time_type newest_src = fs::file_time_type::min();
-    for (const auto& e : fs::recursive_directory_iterator(fs::path(cmake_file).parent_path(), ec)) {
-        if (ec || !e.is_regular_file(ec)) continue;
-        std::string ext = e.path().extension().string();
-        if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
-            ext == ".h" || ext == ".hpp" || e.path().filename() == "CMakeLists.txt") {
-            auto mt = fs::last_write_time(e.path(), ec);
-            if (!ec && mt > newest_src) newest_src = mt;
+    for (const auto& scan_root : spinel::collect_cmake_source_dirs(cmake_file)) {
+        for (auto it = fs::recursive_directory_iterator(scan_root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (it->is_directory(ec)) {
+                auto fn = it->path().filename().string();
+                if (fn == ".git" || fn == "build" || fn == ".cxx" || fn == ".spinel" || fn == "third_party") {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            if (!it->is_regular_file(ec)) continue;
+            std::string ext = it->path().extension().string();
+            if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
+                ext == ".h" || ext == ".hpp" || it->path().filename() == "CMakeLists.txt") {
+                auto mt = fs::last_write_time(it->path(), ec);
+                if (!ec && mt > newest_src) newest_src = mt;
+            }
         }
     }
     fs::file_time_type oldest_so = fs::file_time_type::max();
     bool has_so = false;
     for (const auto& sd : so_dirs) {
         if (!fs::is_directory(sd)) continue;
-        for (const auto& e : fs::directory_iterator(sd, ec)) {
+        for (const auto& e : fs::recursive_directory_iterator(sd, ec)) {
             if (ec || !e.is_regular_file(ec) || e.path().extension() != ".so") continue;
             auto mt = fs::last_write_time(e.path(), ec);
             if (!ec && mt < oldest_so) oldest_so = mt;
@@ -871,6 +884,7 @@ int main(int argc, char** argv) {
     bool no_zip = false;
     bool list_tasks = false;
     bool no_autoextract = false;
+    bool cli_log_stub_calls = false;
     bool show_help = false;
 
     std::string graph_path, out_str, variant = "debug", only_module, test_filter;
@@ -945,6 +959,7 @@ int main(int argc, char** argv) {
         else if (a == "--all") clean_all = true;
         else if (a == "--no-autostart") no_autostart = true;
         else if (a == "--no-autoextract") no_autoextract = true;
+        else if (a == "--log-stub-calls") cli_log_stub_calls = true;
         else if (a == "--predex-deps") predex_deps = true;
         else if (a == "--no-predex-deps") no_predex_deps = true;
         else if (a == "--no-sign") no_sign = true;
@@ -1101,7 +1116,9 @@ int main(int argc, char** argv) {
                         cur_mod = gt.mod_path;
                         std::cout << "\n  Module " << (cur_mod == ":" ? "(root)" : cur_mod) << ":\n";
                     }
-                    std::string tag = (gt.kind == "prep") ? "[auto-prep]" : "[custom]   ";
+                    std::string tag = (gt.kind == "prep") ? "[auto-prep]"
+                                    : (gt.kind == "post") ? "[auto-post]"
+                                                          : "[custom]   ";
                     std::string status;
                     if (!gt.outputs.empty()) {
                         status = task_outputs_present(gt.outputs) ? " [OK]" : " [MISSING]";
@@ -1386,6 +1403,18 @@ int main(int argc, char** argv) {
         m.sqldelight_tasks = spinel::to_str_vec_opt(mv, "sqldelightTasks");
         m.sqldelight_dirs = spinel::to_str_vec_opt(mv, "sqldelightDirs");
         m.prep_tasks = spinel::to_str_vec_opt(mv, "prepTasks");
+        m.post_tasks = spinel::to_str_vec_opt(mv, "postTasks");
+        if (const auto* as = mv.get("androidStubs"); as && as->type == spinel::JsonVal::OBJ) {
+            m.stubs_android_jar = as->get_str("androidJar");
+            m.stubs_output_jar = as->get_str("outputJar");
+            m.stubs_shim_modules = spinel::to_str_vec_opt(*as, "shimModules");
+            if (const auto* d = as->get("depth"); d && d->type == spinel::JsonVal::NUM && d->num > 0) {
+                m.stubs_depth = static_cast<int>(d->num);
+            }
+            if (const auto* lg = as->get("logStubCalls"); lg && lg->type == spinel::JsonVal::BOOL) {
+                m.stubs_log_calls = lg->boolean;
+            }
+        }
         m.custom_tasks = spinel::to_str_vec_opt(mv, "customTasks");
         m.source_dirs = spinel::to_str_vec_opt(mv, "sourceDirs");
         m.deps = spinel::to_str_vec_opt(mv, "deps");
@@ -1836,6 +1865,134 @@ int main(int argc, char** argv) {
     std::cout << "[spinel] COMPILE: " << compiled_cnt.load() << " compiled, " << skipped_cnt.load()
               << " up-to-date in " << compile_ms << " ms\n";
 
+    // Phase 1.5: Post-compile native Android stub resolution (fast in-process SpinelWorker)
+    // and generic Gradle postTasks (only when outputs are missing or classes changed).
+    {
+        std::set<std::string> natively_resolved_outputs;
+        auto is_sibling_build_jar_global = [&](const std::string& p) {
+            if (!spinel::ends_with_ci(p, ".jar")) return false;
+            for (const auto& [d_dir, d_path] : dir_to_mod) {
+                const auto& dm = mods.at(d_path);
+                if (!dm.build_dir.empty()) {
+                    fs::path libs_dir = fs::path(dm.build_dir) / "libs";
+                    if (spinel::path_starts_with_dir(p, libs_dir.string())) return true;
+                }
+            }
+            return false;
+        };
+
+        for (const auto& mp : topo.order) {
+            if (!target_mods.empty() && !target_mods.count(mp)) continue;
+            const Module& m = mods.at(mp);
+            if (m.stubs_output_jar.empty()) continue;
+
+            std::string eff_android_jar = !m.stubs_android_jar.empty() ? m.stubs_android_jar : android_jar;
+            std::string norm_out = spinel::normalize_path_cmp(m.stubs_output_jar);
+            if (eff_android_jar.empty() || !fs::is_regular_file(eff_android_jar)) {
+                std::cerr << "[spinel] WARNING: androidStubs configured for " << mp
+                          << " but android.jar not found (" << eff_android_jar << "); falling back to Gradle postTask if present.\n";
+                continue;
+            }
+
+            bool need_resolve = (compiled_cnt.load() > 0 || force_repackage || !fs::is_regular_file(m.stubs_output_jar));
+            if (!need_resolve) {
+                std::cout << "[spinel] RESOLVE_ANDROID_STUBS (" << mp << "): up-to-date\n";
+                natively_resolved_outputs.insert(norm_out);
+                continue;
+            }
+
+            if (!require_worker()) return 1;
+            std::set<std::string> shim_set(m.stubs_shim_modules.begin(), m.stubs_shim_modules.end());
+            std::set<std::string> closure;
+            collect_transitive_deps(mp, mods, closure);
+
+            std::vector<std::string> req;
+            req.push_back("ANDROID_JAR=" + eff_android_jar);
+            req.push_back("OUT_JAR=" + m.stubs_output_jar);
+            req.push_back("DEPTH=" + std::to_string(m.stubs_depth > 0 ? m.stubs_depth : 4));
+            if (m.stubs_log_calls || cli_log_stub_calls) req.push_back("LOG_STUB_CALLS=1");
+
+            for (const auto& dep_mp : closure) {
+                if (!mods.count(dep_mp)) continue;
+                fs::path cdir = out_dir / mods.at(dep_mp).safe / "classes";
+                if (!fs::is_directory(cdir)) continue;
+                if (shim_set.count(dep_mp)) {
+                    req.push_back("SHIM_CLASSES=" + cdir.string());
+                } else {
+                    req.push_back("APP_CLASSES=" + cdir.string());
+                }
+            }
+            const auto& cp_src = !m.runtime_classpath.empty() ? m.runtime_classpath : mod_final_cp[mp];
+            std::set<std::string> seen_libs;
+            for (const auto& e : cp_src) {
+                if (!fs::is_regular_file(e) || !spinel::ends_with_ci(e, ".jar")) continue;
+                if (is_sibling_build_jar_global(e)) continue;
+                if (spinel::normalize_path_cmp(e) == norm_out) continue;
+                if (seen_libs.insert(e).second) req.push_back("LIB_JAR=" + e);
+            }
+
+            RpcResult sr = worker_rpc(port, "RESOLVE_ANDROID_STUBS", req);
+            std::cout << "[spinel] RESOLVE_ANDROID_STUBS (" << mp << " -> "
+                      << fs::path(m.stubs_output_jar).filename().string() << ") " << sr.header_line << "\n";
+            if (sr.code != 0) {
+                std::cerr << "[spinel] ERROR: RESOLVE_ANDROID_STUBS failed for " << mp << "\n";
+                return sr.code;
+            }
+            natively_resolved_outputs.insert(norm_out);
+        }
+
+        // Run any remaining custom Gradle postTasks not already satisfied natively
+        if (!proj_root.empty()) {
+            std::vector<std::pair<std::string, std::string>> pending_post_tasks;
+            std::set<std::string> seen_post;
+            for (const auto& mp : topo.order) {
+                if (!target_mods.empty() && !target_mods.count(mp)) continue;
+                const Module& m = mods.at(mp);
+                for (const auto& spec : m.post_tasks) {
+                    auto parts = split_delim(spec, '|');
+                    if (parts.size() < 2 || parts[0].empty()) continue;
+                    std::string task_path = parts[0];
+                    std::vector<std::string> outs(parts.begin() + 1, parts.end());
+                    bool all_native = !outs.empty();
+                    for (const auto& o : outs) {
+                        if (!natively_resolved_outputs.count(spinel::normalize_path_cmp(o))) {
+                            all_native = false;
+                            break;
+                        }
+                    }
+                    if (all_native) continue;
+                    std::string first_missing;
+                    bool missing = !task_outputs_present(outs, &first_missing);
+                    if ((missing || compiled_cnt.load() > 0 || force_repackage) && seen_post.insert(task_path).second) {
+                        pending_post_tasks.emplace_back(task_path, missing ? first_missing : "classes updated");
+                    }
+                }
+            }
+            if (!pending_post_tasks.empty()) {
+#ifdef _WIN32
+                fs::path gradlew = proj_root / "gradlew.bat";
+#else
+                fs::path gradlew = proj_root / "gradlew";
+#endif
+                if (fs::is_regular_file(gradlew)) {
+                    std::vector<std::string> gargs = {"--project-dir", proj_root.string(), "--no-daemon"};
+                    for (const auto& prop : resolved_extract_props) gargs.push_back(prop);
+                    for (const auto& [t, _] : pending_post_tasks) gargs.push_back(t);
+                    std::cout << "[spinel] Auto-running " << pending_post_tasks.size()
+                              << " custom Gradle post-compile task(s):\n";
+                    for (const auto& [t, reason] : pending_post_tasks) {
+                        std::cout << "  - " << t << " (" << reason << ")\n";
+                    }
+                    int prc = spinel::run_process(gradlew.string(), gargs, false);
+                    if (prc != 0) {
+                        std::cerr << "[spinel] ERROR: post-compile tasks failed (exit=" << prc << ")\n";
+                        return prc;
+                    }
+                }
+            }
+        }
+    }
+
     // Phase 2: Two-tier incremental D8 (per-class app-dex + cached deps-dex) + dynamic APK packaging
     if (!dex_module.empty() && mods.count(dex_module)) {
         const Module& am = mods.at(dex_module);
@@ -2250,9 +2407,30 @@ int main(int argc, char** argv) {
                 if (mit == mods.end() || mit->second.cmake_path.empty()) continue;
                 cmake_owners[mit->second.cmake_path] = mit->second.safe;
             }
+            // Prepend any previously built Spinel NDK output dirs so subsequent Kotlin-only
+            // `spinel apk` runs keep packing Spinel's freshly built .so files instead of
+            // falling back to older Gradle merged_native_libs.
+            {
+                std::vector<std::string> spinel_so_dirs;
+                for (const auto& [_cf, safe] : cmake_owners) {
+                    fs::path n_dir = out_dir / safe / "native" / abi;
+                    if (fs::is_directory(n_dir)) spinel_so_dirs.push_back(n_dir.string());
+                }
+                if (!spinel_so_dirs.empty()) {
+                    std::vector<std::string> combined = spinel_so_dirs;
+                    for (const auto& sd : so_dirs) {
+                        if (std::find(combined.begin(), combined.end(), sd) == combined.end()) combined.push_back(sd);
+                    }
+                    so_dirs = std::move(combined);
+                }
+            }
             bool native_dirty = use_ndk;
-            for (const auto& [cf, _safe] : cmake_owners) {
-                if (native_sources_newer(cf, so_dirs)) { native_dirty = true; break; }
+            for (const auto& [cf, safe] : cmake_owners) {
+                fs::path n_dir = out_dir / safe / "native" / abi;
+                std::vector<std::string> check_dirs = fs::is_directory(n_dir)
+                    ? std::vector<std::string>{n_dir.string()}
+                    : so_dirs;
+                if (native_sources_newer(cf, check_dirs)) { native_dirty = true; break; }
             }
             if (native_dirty && !cmake_owners.empty()) {
                 std::vector<std::string> fresh_so_dirs;
@@ -2260,7 +2438,7 @@ int main(int argc, char** argv) {
                     auto nr = spinel::run_incremental_ndk(sdk_dir, cf, abi, min_sdk, out_dir / safe);
                     if (nr.ok) {
                         ndk_changed = ndk_changed || nr.changed;
-                        if (nr.changed) fresh_so_dirs.push_back(nr.so_dir);
+                        if (!nr.so_dir.empty()) fresh_so_dirs.push_back(nr.so_dir);
                     }
                 }
                 if (!fresh_so_dirs.empty()) {
@@ -2307,8 +2485,8 @@ int main(int argc, char** argv) {
                     if (!need_package) {
                         for (const auto& sd : so_dirs) {
                             if (!fs::is_directory(sd)) continue;
-                            for (const auto& e : fs::directory_iterator(sd, ec)) {
-                                if (e.is_regular_file() && e.path().extension() == ".so" &&
+                            for (const auto& e : fs::recursive_directory_iterator(sd, ec)) {
+                                if (!ec && e.is_regular_file(ec) && e.path().extension() == ".so" &&
                                     fs::last_write_time(e.path(), ec) > apk_time) {
                                     need_package = true;
                                     break;
@@ -2701,17 +2879,28 @@ int main(int argc, char** argv) {
             return 2;
         }
         const Module& cm = mods.at(target);
+        bool has_resolved_stubs = !cm.stubs_output_jar.empty() && fs::is_regular_file(cm.stubs_output_jar);
+        std::set<std::string> grafted_shims;
+        if (has_resolved_stubs) {
+            grafted_shims.insert(cm.stubs_shim_modules.begin(), cm.stubs_shim_modules.end());
+        }
         std::vector<std::string> req;
         fs::path self_cls = out_dir / cm.safe / "classes";
         if (fs::is_directory(self_cls)) req.push_back("SCAN=" + self_cls.string());
         for (const auto& d : cm.deps) {
-            if (mods.count(d)) {
+            if (mods.count(d) && !grafted_shims.count(d)) {
                 fs::path dc = out_dir / mods.at(d).safe / "classes";
                 if (fs::is_directory(dc)) req.push_back("SCAN=" + dc.string());
             }
         }
+        std::set<std::string> seen_chk_cp;
+        if (has_resolved_stubs && seen_chk_cp.insert(spinel::normalize_path_cmp(cm.stubs_output_jar)).second) {
+            req.push_back("CP=" + cm.stubs_output_jar);
+        }
         const auto& cp_src = !cm.runtime_classpath.empty() ? cm.runtime_classpath : mod_final_cp[target];
-        for (const auto& e : cp_src) req.push_back("CP=" + e);
+        for (const auto& e : cp_src) {
+            if (seen_chk_cp.insert(spinel::normalize_path_cmp(e)).second) req.push_back("CP=" + e);
+        }
         for (const auto& p : check_prefixes) req.push_back("PREFIX=" + p);
         RpcResult cr = worker_rpc(port, "CHECK_LINKAGE", req);
         std::cout << "[spinel] CHECK_LINKAGE (" << target << ") " << cr.header_line << "\n";
@@ -2850,6 +3039,11 @@ int main(int argc, char** argv) {
 
         auto pkg_mods = collect_transitive_mods(target);
         const auto& cp_src = !pm.runtime_classpath.empty() ? pm.runtime_classpath : mod_final_cp[target];
+        bool has_resolved_stubs = !pm.stubs_output_jar.empty() && fs::is_regular_file(pm.stubs_output_jar);
+        std::set<std::string> grafted_shims;
+        if (has_resolved_stubs) {
+            grafted_shims.insert(pm.stubs_shim_modules.begin(), pm.stubs_shim_modules.end());
+        }
 
         bool need_app_jar = force_repackage || compiled_cnt.load() > 0 || !fs::is_regular_file(dist_dir / "lib" / "app-classes.jar");
         if (need_app_jar) {
@@ -2860,6 +3054,7 @@ int main(int argc, char** argv) {
                 }
             };
             for (const auto& mp_id : pkg_mods) {
+                if (grafted_shims.count(mp_id)) continue; // merged & grafted into stubs_output_jar
                 const auto& dm = mods.at(mp_id);
                 add_cls_dir(out_dir / dm.safe / "classes");
                 for (const auto& rsub : {"src/jvmMain/resources", "src/desktopMain/resources", "src/commonMain/resources", "src/main/resources"}) {
@@ -2886,8 +3081,13 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        std::set<std::string> seen_pkg_jars;
+        if (has_resolved_stubs && seen_pkg_jars.insert(spinel::normalize_path_cmp(pm.stubs_output_jar)).second) {
+            req.push_back("JAR=" + pm.stubs_output_jar);
+        }
         for (const auto& e : cp_src) {
-            if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar") && !is_sibling_build_jar(e)) {
+            if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar") && !is_sibling_build_jar(e) &&
+                seen_pkg_jars.insert(spinel::normalize_path_cmp(e)).second) {
                 req.push_back("JAR=" + e);
             }
         }
@@ -2932,7 +3132,13 @@ int main(int argc, char** argv) {
                 for (const auto& d : mods.at(cur).deps) stack.push_back(d);
             }
         }
+        bool has_resolved_stubs = !rm.stubs_output_jar.empty() && fs::is_regular_file(rm.stubs_output_jar);
+        std::set<std::string> grafted_shims;
+        if (has_resolved_stubs) {
+            grafted_shims.insert(rm.stubs_shim_modules.begin(), rm.stubs_shim_modules.end());
+        }
         for (const auto& mp_id : run_mods) {
+            if (grafted_shims.count(mp_id)) continue; // merged & grafted into stubs_output_jar
             const auto& dm = mods.at(mp_id);
             add_rcp((out_dir / dm.safe / "classes").string());
             for (const auto& rsub : {"src/jvmMain/resources", "src/desktopMain/resources", "src/commonMain/resources", "src/main/resources"}) {
@@ -2952,6 +3158,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (has_resolved_stubs) add_rcp(rm.stubs_output_jar);
         auto is_sibling_jar = [&](const std::string& p) {
             if (!spinel::ends_with_ci(p, ".jar")) return false;
             for (const auto& [d_dir, d_path] : dir_to_mod) {

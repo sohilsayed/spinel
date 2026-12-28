@@ -1032,6 +1032,46 @@ public class SpinelWorker {
                             out.println("LOG:" + t.toString());
                         }
                         out.println("DONE");
+                    } else if (cmd.equals("RESOLVE_ANDROID_STUBS")) {
+                        try {
+                            Path androidJar = null, outJar = null;
+                            List<Path> appClassDirs = new ArrayList<>();
+                            List<Path> shimClassDirs = new ArrayList<>();
+                            List<Path> libJars = new ArrayList<>();
+                            List<String> prefixes = new ArrayList<>();
+                            int maxDepth = 4;
+                            boolean logStubCalls = false;
+                            for (String l : lines) {
+                                if (l.startsWith("ANDROID_JAR=")) androidJar = Paths.get(l.substring(12));
+                                else if (l.startsWith("OUT_JAR=")) outJar = Paths.get(l.substring(8));
+                                else if (l.startsWith("APP_CLASSES=")) appClassDirs.add(Paths.get(l.substring(12)));
+                                else if (l.startsWith("SHIM_CLASSES=")) shimClassDirs.add(Paths.get(l.substring(13)));
+                                else if (l.startsWith("LIB_JAR=")) libJars.add(Paths.get(l.substring(8)));
+                                else if (l.startsWith("PREFIX=")) prefixes.add(l.substring(7));
+                                else if (l.startsWith("DEPTH=")) maxDepth = Integer.parseInt(l.substring(6).trim());
+                                else if (l.equals("LOG_STUB_CALLS=1")) logStubCalls = true;
+                            }
+                            if (androidJar == null || outJar == null) {
+                                out.println("CODE=1 MS=0");
+                                out.println("LOG:RESOLVE_ANDROID_STUBS requires ANDROID_JAR= and OUT_JAR=");
+                            } else {
+                                AndroidStubResolver.Result r = AndroidStubResolver.resolve(
+                                    androidJar, outJar, appClassDirs, shimClassDirs, libJars, prefixes, maxDepth, logStubCalls
+                                );
+                                long ms = (System.nanoTime() - t0) / 1_000_000L;
+                                out.println("CODE=0 MS=" + ms
+                                    + " EXTRACTED=" + r.extractedClasses
+                                    + " GRAFTED=" + r.graftedClasses
+                                    + " METHODS=" + r.graftedMethods
+                                    + " FIELDS=" + r.graftedFields
+                                    + " SHIMS=" + r.copiedShimEntries);
+                            }
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
                     } else {
                         out.println("CODE=1 MS=0");
                         out.println("LOG:Unknown command: " + cmd);
