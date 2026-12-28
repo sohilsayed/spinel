@@ -921,6 +921,7 @@ public class SpinelWorker {
                             boolean stripSqlite = false;
                             String keepOs = "Windows";
                             List<Path> classDirs = new ArrayList<>();
+                            List<Path> firstJars = new ArrayList<>();
                             List<Path> jars = new ArrayList<>();
                             for (String l : lines) {
                                 if (l.startsWith("DIST=")) distDir = Paths.get(l.substring(5));
@@ -928,18 +929,21 @@ public class SpinelWorker {
                                 else if (l.equals("STRIP_SQLITE=1")) stripSqlite = true;
                                 else if (l.startsWith("KEEP_OS=")) keepOs = l.substring(8);
                                 else if (l.startsWith("CLASSES=")) classDirs.add(Paths.get(l.substring(8)));
+                                else if (l.startsWith("FIRST_JAR=")) firstJars.add(Paths.get(l.substring(10)));
                                 else if (l.startsWith("JAR=")) jars.add(Paths.get(l.substring(4)));
                             }
                             if (distDir == null) {
                                 out.println("CODE=1 MS=0");
                                 out.println("LOG:PACKAGE_DESKTOP requires DIST=");
                             } else {
+                                Path libFirstDir = distDir.resolve("lib-first");
                                 Path libDir = distDir.resolve("lib");
+                                Files.createDirectories(libFirstDir);
                                 Files.createDirectories(libDir);
-                                // Pack compiled classes + resource dirs into app-classes.jar atomically (BEST_SPEED)
+                                // Pack compiled classes + resource dirs into lib-first/app-classes.jar atomically (BEST_SPEED)
                                 if (!classDirs.isEmpty()) {
-                                    Path appJar = libDir.resolve("app-classes.jar");
-                                    Path appJarTmp = libDir.resolve("app-classes.jar.tmp");
+                                    Path appJar = libFirstDir.resolve("app-classes.jar");
+                                    Path appJarTmp = libFirstDir.resolve("app-classes.jar.tmp");
                                     Set<String> seen = new HashSet<>();
                                     Map<String, LinkedHashSet<String>> services = new LinkedHashMap<>();
                                     try {
@@ -984,11 +988,32 @@ public class SpinelWorker {
                                     }
                                 }
                                 int copied = 0;
+                                Set<String> expectedFirstJars = new HashSet<>();
+                                expectedFirstJars.add("app-classes.jar");
+                                for (Path j : firstJars) {
+                                    if (!Files.isRegularFile(j)) continue;
+                                    String fn = j.getFileName().toString();
+                                    expectedFirstJars.add(fn);
+                                    Path dst = libFirstDir.resolve(fn);
+                                    if (!Files.isRegularFile(dst) || Files.size(dst) != Files.size(j) ||
+                                        !Files.getLastModifiedTime(dst).equals(Files.getLastModifiedTime(j))) {
+                                        Files.copy(j, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                                        copied++;
+                                    }
+                                }
+                                try (var firstStream = Files.list(libFirstDir)) {
+                                    firstStream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".jar"))
+                                        .forEach(p -> {
+                                            if (!expectedFirstJars.contains(p.getFileName().toString())) {
+                                                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                                            }
+                                        });
+                                }
                                 Set<String> expectedJars = new HashSet<>();
-                                expectedJars.add("app-classes.jar");
                                 for (Path j : jars) {
                                     if (!Files.isRegularFile(j)) continue;
                                     String fn = j.getFileName().toString();
+                                    if (expectedFirstJars.contains(fn)) continue;
                                     expectedJars.add(fn);
                                     Path dst = libDir.resolve(fn);
                                     if (stripSqlite && fn.startsWith("sqlite-jdbc") && fn.endsWith(".jar")) {

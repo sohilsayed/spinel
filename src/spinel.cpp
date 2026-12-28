@@ -2988,7 +2988,7 @@ int main(int argc, char** argv) {
                << "if exist \"%DIR%runtime\\bin\\java.exe\" (set \"JAVA=%DIR%runtime\\bin\\java.exe\") else (set \"JAVA=java\")\r\n"
                << "\"%JAVA%\"";
             for (const auto& ja : pm.run_jvm_args) lf << " \"" << ja << "\"";
-            lf << " -cp \"%DIR%lib\\*\" " << pm.main_class << " %*\r\n";
+            lf << " -cp \"%DIR%lib-first\\*;%DIR%lib\\*\" " << pm.main_class << " %*\r\n";
 #else
             fs::path launcher = dist_dir / (pm.safe + ".sh");
             std::ofstream lf(launcher, std::ios::trunc);
@@ -2996,7 +2996,7 @@ int main(int argc, char** argv) {
                << "JAVA=\"java\"; [ -x \"$DIR/runtime/bin/java\" ] && JAVA=\"$DIR/runtime/bin/java\"\n"
                << "exec \"$JAVA\"";
             for (const auto& ja : pm.run_jvm_args) lf << " \"" << ja << "\"";
-            lf << " -cp \"$DIR/lib/*\" " << pm.main_class << " \"$@\"\n";
+            lf << " -cp \"$DIR/lib-first/*:$DIR/lib/*\" " << pm.main_class << " \"$@\"\n";
 #endif
         }
 
@@ -3045,7 +3045,7 @@ int main(int argc, char** argv) {
             grafted_shims.insert(pm.stubs_shim_modules.begin(), pm.stubs_shim_modules.end());
         }
 
-        bool need_app_jar = force_repackage || compiled_cnt.load() > 0 || !fs::is_regular_file(dist_dir / "lib" / "app-classes.jar");
+        bool need_app_jar = force_repackage || compiled_cnt.load() > 0 || !fs::is_regular_file(dist_dir / "lib-first" / "app-classes.jar");
         if (need_app_jar) {
             std::set<std::string> seen_cls;
             auto add_cls_dir = [&](const fs::path& d) {
@@ -3081,14 +3081,34 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        std::set<std::string> first_jar_paths;
+        auto collect_task_jars = [&](const std::vector<std::string>& specs) {
+            for (const auto& spec : specs) {
+                size_t p = spec.find('|');
+                while (p != std::string::npos) {
+                    size_t nxt = spec.find('|', p + 1);
+                    std::string out_p = (nxt == std::string::npos) ? spec.substr(p + 1) : spec.substr(p + 1, nxt - p - 1);
+                    if (spinel::ends_with_ci(out_p, ".jar") && fs::is_regular_file(out_p)) {
+                        first_jar_paths.insert(spinel::normalize_path_cmp(out_p));
+                    }
+                    p = nxt;
+                }
+            }
+        };
+        collect_task_jars(pm.prep_tasks);
+        collect_task_jars(pm.post_tasks);
+
         std::set<std::string> seen_pkg_jars;
         if (has_resolved_stubs && seen_pkg_jars.insert(spinel::normalize_path_cmp(pm.stubs_output_jar)).second) {
-            req.push_back("JAR=" + pm.stubs_output_jar);
+            req.push_back("FIRST_JAR=" + pm.stubs_output_jar);
         }
         for (const auto& e : cp_src) {
-            if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar") && !is_sibling_build_jar(e) &&
-                seen_pkg_jars.insert(spinel::normalize_path_cmp(e)).second) {
-                req.push_back("JAR=" + e);
+            if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar") && !is_sibling_build_jar(e)) {
+                std::string norm = spinel::normalize_path_cmp(e);
+                if (seen_pkg_jars.insert(norm).second) {
+                    if (first_jar_paths.count(norm)) req.push_back("FIRST_JAR=" + e);
+                    else req.push_back("JAR=" + e);
+                }
             }
         }
         RpcResult pr = worker_rpc(port, "PACKAGE_DESKTOP", req);
