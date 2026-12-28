@@ -2981,19 +2981,36 @@ int main(int argc, char** argv) {
 
         // Generate clean launch script with extracted runJvmArgs
         if (!pm.main_class.empty()) {
+            std::string native_lib_path;
+            for (const auto& ja : pm.run_jvm_args) {
+                if (ja.rfind("-Djava.library.path=", 0) == 0) {
+                    std::string val = ja.substr(20);
+                    if (!val.empty()) {
+                        if (!native_lib_path.empty()) native_lib_path += CP_SEP;
+                        native_lib_path += val;
+                    }
+                }
+            }
 #ifdef _WIN32
             fs::path launcher = dist_dir / (pm.safe + ".bat");
             std::ofstream lf(launcher, std::ios::trunc);
-            lf << "@echo off\r\nsetlocal\r\nset \"DIR=%~dp0\"\r\n"
-               << "if exist \"%DIR%runtime\\bin\\java.exe\" (set \"JAVA=%DIR%runtime\\bin\\java.exe\") else (set \"JAVA=java\")\r\n"
+            lf << "@echo off\r\nsetlocal\r\nset \"DIR=%~dp0\"\r\n";
+            if (!native_lib_path.empty()) {
+                lf << "set \"PATH=" << native_lib_path << ";%PATH%\"\r\n";
+            }
+            lf << "if exist \"%DIR%runtime\\bin\\java.exe\" (set \"JAVA=%DIR%runtime\\bin\\java.exe\") else (set \"JAVA=java\")\r\n"
                << "\"%JAVA%\"";
             for (const auto& ja : pm.run_jvm_args) lf << " \"" << ja << "\"";
             lf << " -cp \"%DIR%lib-first\\*;%DIR%lib\\*\" " << pm.main_class << " %*\r\n";
 #else
             fs::path launcher = dist_dir / (pm.safe + ".sh");
             std::ofstream lf(launcher, std::ios::trunc);
-            lf << "#!/usr/bin/env bash\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
-               << "JAVA=\"java\"; [ -x \"$DIR/runtime/bin/java\" ] && JAVA=\"$DIR/runtime/bin/java\"\n"
+            lf << "#!/usr/bin/env bash\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n";
+            if (!native_lib_path.empty()) {
+                lf << "export LD_LIBRARY_PATH=\"" << native_lib_path << ":${LD_LIBRARY_PATH:-}\"\n"
+                   << "export DYLD_LIBRARY_PATH=\"" << native_lib_path << ":${DYLD_LIBRARY_PATH:-}\"\n";
+            }
+            lf << "JAVA=\"java\"; [ -x \"$DIR/runtime/bin/java\" ] && JAVA=\"$DIR/runtime/bin/java\"\n"
                << "exec \"$JAVA\"";
             for (const auto& ja : pm.run_jvm_args) lf << " \"" << ja << "\"";
             lf << " -cp \"$DIR/lib-first/*:$DIR/lib/*\" " << pm.main_class << " \"$@\"\n";
@@ -3212,6 +3229,31 @@ int main(int argc, char** argv) {
             }
             af << "-cp\n\"" << fwd(cp_str.str()) << "\"\n";
             af << rm.main_class << "\n";
+        }
+        std::string native_lib_path;
+        for (const auto& ja : rm.run_jvm_args) {
+            if (ja.rfind("-Djava.library.path=", 0) == 0) {
+                std::string val = ja.substr(20);
+                if (!val.empty()) {
+                    if (!native_lib_path.empty()) native_lib_path += CP_SEP;
+                    native_lib_path += val;
+                }
+            }
+        }
+        if (!native_lib_path.empty()) {
+#ifdef _WIN32
+            const char* cur_path = std::getenv("PATH");
+            std::string next_path = native_lib_path + (cur_path && *cur_path ? (std::string(";") + cur_path) : "");
+            _putenv_s("PATH", next_path.c_str());
+#elif defined(__APPLE__)
+            const char* cur_path = std::getenv("DYLD_LIBRARY_PATH");
+            std::string next_path = native_lib_path + (cur_path && *cur_path ? (std::string(":") + cur_path) : "");
+            setenv("DYLD_LIBRARY_PATH", next_path.c_str(), 1);
+#else
+            const char* cur_path = std::getenv("LD_LIBRARY_PATH");
+            std::string next_path = native_lib_path + (cur_path && *cur_path ? (std::string(":") + cur_path) : "");
+            setenv("LD_LIBRARY_PATH", next_path.c_str(), 1);
+#endif
         }
         std::cout << "[spinel] Launching JVM desktop app: " << rm.main_class
                   << " (" << rm.run_jvm_args.size() << " JVM args)\n";
