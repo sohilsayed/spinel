@@ -366,7 +366,7 @@ final class AndroidStubResolver {
                                 androidMetaCache.put(cls, aMeta);
                             }
                             ClassMeta sMeta = shimMeta.get(cls);
-                            GraftOutcome go = graftMissingMembers(origBytes, sMeta, aMeta, superCtorLookup, logStubCalls);
+                            GraftOutcome go = graftMissingMembers(origBytes, sMeta, aMeta, shimMeta, superCtorLookup, logStubCalls);
                             if (go.methodsAdded > 0 || go.fieldsAdded > 0) {
                                 finalBytes = go.bytes;
                                 res.graftedClasses++;
@@ -867,10 +867,42 @@ final class AndroidStubResolver {
         return cw.toByteArray();
     }
 
+    private static boolean hasInheritedConcreteShimMethod(ClassMeta start, String methodKey, Map<String, ClassMeta> allShimMeta) {
+        Set<String> seen = new HashSet<>();
+        String curName = start.superName;
+        while (curName != null && !curName.equals("java/lang/Object") && seen.add(curName)) {
+            ClassMeta sup = allShimMeta.get(curName);
+            if (sup == null) break;
+            MethodMeta mm = sup.methods.get(methodKey);
+            if (mm != null && (mm.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT)) == 0) {
+                return true;
+            }
+            curName = sup.superName;
+        }
+        return false;
+    }
+
+    private static boolean hasInheritedShimField(ClassMeta start, String fieldName, Map<String, ClassMeta> allShimMeta) {
+        Set<String> seen = new HashSet<>();
+        String curName = start.superName;
+        while (curName != null && !curName.equals("java/lang/Object") && seen.add(curName)) {
+            ClassMeta sup = allShimMeta.get(curName);
+            if (sup == null) break;
+            for (FieldMeta fm : sup.fields.values()) {
+                if (fm.name.equals(fieldName) && (fm.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC)) == 0) {
+                    return true;
+                }
+            }
+            curName = sup.superName;
+        }
+        return false;
+    }
+
     private static GraftOutcome graftMissingMembers(
         byte[] shimBytes,
         ClassMeta shimMeta,
         ClassMeta androidMeta,
+        Map<String, ClassMeta> allShimMeta,
         SuperCtorLookup superCtorLookup,
         boolean logStubCalls
     ) {
@@ -878,9 +910,9 @@ final class AndroidStubResolver {
         for (var e : androidMeta.fields.entrySet()) {
             FieldMeta fm = e.getValue();
             if ((fm.access & Opcodes.ACC_PRIVATE) != 0) continue;
-            if (!shimMeta.fields.containsKey(e.getKey())) {
-                missingFields.add(fm);
-            }
+            if (shimMeta.fields.containsKey(e.getKey())) continue;
+            if ((fm.access & Opcodes.ACC_STATIC) == 0 && hasInheritedShimField(shimMeta, fm.name, allShimMeta)) continue;
+            missingFields.add(fm);
         }
 
         boolean isShimInterface = (shimMeta.access & Opcodes.ACC_INTERFACE) != 0;
@@ -891,6 +923,10 @@ final class AndroidStubResolver {
             if ("<clinit>".equals(mm.name)) continue;
             if (shimMeta.methods.containsKey(e.getKey())) continue;
             if (isShimInterface && "<init>".equals(mm.name)) continue;
+            if (!isShimInterface && !"<init>".equals(mm.name) && (mm.access & Opcodes.ACC_STATIC) == 0
+                && hasInheritedConcreteShimMethod(shimMeta, e.getKey(), allShimMeta)) {
+                continue;
+            }
             missingMethods.add(mm);
         }
 
