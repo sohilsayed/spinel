@@ -3237,6 +3237,16 @@ int main(int argc, char** argv) {
                     "--compress=zip-6",
                     "--output", jre_dir.string()
                 }, false);
+                if (jrc != 0) {
+                    std::error_code jec;
+                    fs::remove_all(jre_dir, jec);
+                    jrc = spinel::run_process("jlink", {
+                        "--add-modules", jlink_modules,
+                        "--strip-debug", "--no-man-pages", "--no-header-files",
+                        "--compress=2",
+                        "--output", jre_dir.string()
+                    }, false);
+                }
                 auto jl_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - t_jl0).count();
                 std::cout << "[spinel] JLINK exit=" << jrc << " in " << jl_ms << " ms\n";
