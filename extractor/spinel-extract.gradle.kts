@@ -17,6 +17,22 @@ fun jsonEscape(s: String): String {
     return sb.toString()
 }
 
+fun collectCopySpecPatterns(spec: Any?, includes: MutableSet<String>, excludes: MutableSet<String>) {
+    if (spec == null) return
+    try {
+        val inc = spec.javaClass.getMethod("getIncludes").invoke(spec) as? Iterable<*>
+        inc?.forEach { if (it != null) includes.add(it.toString()) }
+    } catch (_: Throwable) {}
+    try {
+        val exc = spec.javaClass.getMethod("getExcludes").invoke(spec) as? Iterable<*>
+        exc?.forEach { if (it != null) excludes.add(it.toString()) }
+    } catch (_: Throwable) {}
+    try {
+        val children = spec.javaClass.getMethod("getChildren").invoke(spec) as? Iterable<*>
+        children?.forEach { collectCopySpecPatterns(it, includes, excludes) }
+    } catch (_: Throwable) {}
+}
+
 fun jsonArray(items: List<String>): String =
     items.joinToString(",", "[", "]") { jsonEscape(it) }
 
@@ -161,10 +177,39 @@ gradle.projectsEvaluated {
                 } catch (_: Throwable) { emptyList() }
 
                 val depModules = mutableSetOf<String>()
+                val filteredJarsJson = mutableListOf<String>()
+                val normSep = File.separatorChar
+                fun normPath(s: String): String = s.replace('\\', '/').lowercase()
                 for (cpEntry in allLibPaths) {
-                    for (other in rootProj.subprojects) {
-                        if (other.path != p.path && cpEntry.startsWith(other.projectDir.absolutePath + File.separator)) {
-                            depModules.add(other.path)
+                    val bestOther = rootProj.subprojects
+                        .filter { other -> other.path != p.path && cpEntry.startsWith(other.projectDir.absolutePath + normSep) }
+                        .maxByOrNull { it.projectDir.absolutePath.length }
+                    if (bestOther != null) {
+                        depModules.add(bestOther.path)
+                        if (cpEntry.endsWith(".jar", ignoreCase = true)) {
+                            val normCp = normPath(cpEntry)
+                            try {
+                                val matchingJar = bestOther.tasks
+                                    .withType(org.gradle.api.tasks.bundling.Jar::class.java)
+                                    .firstOrNull { jt ->
+                                        try {
+                                            normPath(jt.archiveFile.get().asFile.absolutePath) == normCp
+                                        } catch (_: Throwable) { false }
+                                    }
+                                if (matchingJar != null) {
+                                    val incs = linkedSetOf<String>()
+                                    val excs = linkedSetOf<String>()
+                                    collectCopySpecPatterns(matchingJar.rootSpec, incs, excs)
+                                    if (incs.isNotEmpty() || excs.isNotEmpty()) {
+                                        filteredJarsJson.add(
+                                            "{\"origPath\":" + jsonEscape(cpEntry) +
+                                                ",\"dep\":" + jsonEscape(bestOther.path) +
+                                                ",\"includes\":" + jsonArray(incs.toList()) +
+                                                ",\"excludes\":" + jsonArray(excs.toList()) + "}"
+                                        )
+                                    }
+                                }
+                            } catch (_: Throwable) {}
                         }
                     }
                 }
@@ -668,6 +713,9 @@ gradle.projectsEvaluated {
                     append("\"customTasks\":").append(jsonArray(customTasks.sorted())).append(",")
                     append("\"sourceDirs\":").append(jsonArray(sourceDirs.sorted())).append(",")
                     append("\"deps\":").append(jsonArray(depModules.sorted())).append(",")
+                    if (filteredJarsJson.isNotEmpty()) {
+                        append("\"filteredJars\":[").append(filteredJarsJson.joinToString(",")).append("],")
+                    }
                     append("\"sources\":").append(jsonArray(sources.sorted())).append(",")
                     append("\"commonSources\":").append(jsonArray(commonSources.sorted())).append(",")
                     append("\"classpath\":").append(jsonArray(libraries)).append(",")

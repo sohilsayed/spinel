@@ -1097,6 +1097,38 @@ public class SpinelWorker {
                             out.println("LOG:" + t.toString());
                         }
                         out.println("DONE");
+                    } else if (cmd.equals("GRAFT_COMPILE_SHIMS")) {
+                        try {
+                            Path androidJar = null, shimDir = null, outDir = null, androidOnlyJar = null;
+                            List<String> prefixes = new ArrayList<>();
+                            for (String l : lines) {
+                                if (l.startsWith("ANDROID_JAR=")) androidJar = Paths.get(l.substring(12));
+                                else if (l.startsWith("SHIM_DIR=")) shimDir = Paths.get(l.substring(9));
+                                else if (l.startsWith("OUT_DIR=")) outDir = Paths.get(l.substring(8));
+                                else if (l.startsWith("ANDROID_ONLY_JAR=")) androidOnlyJar = Paths.get(l.substring(17));
+                                else if (l.startsWith("PREFIX=")) prefixes.add(l.substring(7));
+                            }
+                            if (androidJar == null) {
+                                out.println("CODE=1 MS=0");
+                                out.println("LOG:GRAFT_COMPILE_SHIMS requires ANDROID_JAR=");
+                            } else {
+                                AndroidStubResolver.Result r = AndroidStubResolver.graftCompileShims(
+                                    androidJar, shimDir, outDir, androidOnlyJar, prefixes
+                                );
+                                long ms = (System.nanoTime() - t0) / 1_000_000L;
+                                out.println("CODE=0 MS=" + ms
+                                    + " EXTRACTED=" + r.extractedClasses
+                                    + " GRAFTED=" + r.graftedClasses
+                                    + " METHODS=" + r.graftedMethods
+                                    + " FIELDS=" + r.graftedFields
+                                    + " SHIMS=" + r.copiedShimEntries);
+                            }
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
                     } else {
                         out.println("CODE=1 MS=0");
                         out.println("LOG:Unknown command: " + cmd);

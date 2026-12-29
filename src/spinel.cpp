@@ -657,6 +657,11 @@ static bool ensure_worker_running(
     return false;
 }
 
+struct FilteredJar {
+    std::string orig_path, dep;
+    std::vector<std::string> includes, excludes;
+};
+
 struct Module {
     std::string path, dir, build_dir, safe;
     std::string application_id, ns, version_code, version_name, main_class, run_working_dir, manifest_file, cmake_path;
@@ -664,6 +669,7 @@ struct Module {
     std::vector<std::string> test_sources, test_classpath, test_runtime_classpath, test_plugin_classpath, test_args;
     std::vector<std::string> res_dirs, assets_dirs, aidl_dirs, build_config_fields;
     std::vector<std::string> sqldelight_tasks, sqldelight_dirs, prep_tasks, post_tasks, custom_tasks, source_dirs;
+    std::vector<FilteredJar> filtered_jars;
     std::string stubs_android_jar, stubs_output_jar;
     std::vector<std::string> stubs_shim_modules;
     int stubs_depth = 4;
@@ -848,7 +854,122 @@ static void collect_transitive_deps(
     }
 }
 
+static bool match_ant_glob_rec(const std::string& s, size_t si, const std::string& p, size_t pi) {
+    while (pi < p.size()) {
+        if (pi + 1 < p.size() && p[pi] == '*' && p[pi + 1] == '*') {
+            size_t next_pi = pi + 2;
+            if (next_pi < p.size() && p[next_pi] == '/') next_pi++;
+            if (next_pi == p.size()) return true;
+            for (size_t k = si; k <= s.size(); ++k) {
+                if (match_ant_glob_rec(s, k, p, next_pi)) return true;
+            }
+            return false;
+        }
+        if (p[pi] == '*') {
+            size_t next_pi = pi + 1;
+            for (size_t k = si; k <= s.size(); ++k) {
+                if (k > si && s[k - 1] == '/') break;
+                if (match_ant_glob_rec(s, k, p, next_pi)) return true;
+            }
+            return false;
+        }
+        if (si >= s.size()) return false;
+        if (p[pi] == '?' && s[si] != '/') { si++; pi++; continue; }
+        if (p[pi] == s[si]) { si++; pi++; continue; }
+        return false;
+    }
+    return si == s.size();
+}
+
+static bool matches_ant_glob(const std::string& rel_path, const std::string& pattern) {
+    std::string s = rel_path;
+    std::string p = pattern;
+    std::replace(s.begin(), s.end(), '\\', '/');
+    std::replace(p.begin(), p.end(), '\\', '/');
+    while (!s.empty() && s.front() == '/') s.erase(s.begin());
+    while (!p.empty() && p.front() == '/') p.erase(p.begin());
+    if (!p.empty() && p.back() == '/') p += "**";
+    return match_ant_glob_rec(s, 0, p, 0);
+}
+
+static bool passes_jar_filters(
+    const std::string& rel_path,
+    const std::vector<std::string>& includes,
+    const std::vector<std::string>& excludes
+) {
+    if (!includes.empty()) {
+        bool inc_ok = false;
+        for (const auto& pat : includes) {
+            if (matches_ant_glob(rel_path, pat)) { inc_ok = true; break; }
+        }
+        if (!inc_ok) return false;
+    }
+    for (const auto& pat : excludes) {
+        if (matches_ant_glob(rel_path, pat)) return false;
+    }
+    return true;
+}
+
+static std::string sync_filtered_classes(
+    const fs::path& src_classes,
+    const fs::path& src_manifest,
+    const fs::path& dst_dir,
+    const std::vector<std::string>& includes,
+    const std::vector<std::string>& excludes
+) {
+    std::string sig = file_stat_sig(src_manifest) + "|" + spinel::hash_vec_hex(includes) + "|" + spinel::hash_vec_hex(excludes);
+    fs::path sig_file = dst_dir / ".filter.sig";
+    std::error_code ec;
+    if (fs::is_regular_file(sig_file, ec)) {
+        std::ifstream sf(sig_file);
+        std::string prev;
+        if (std::getline(sf, prev) && prev == sig) {
+            return sig;
+        }
+    }
+    fs::create_directories(dst_dir, ec);
+    std::set<std::string> kept;
+    for (const auto& e : fs::recursive_directory_iterator(src_classes, ec)) {
+        if (!e.is_regular_file()) continue;
+        std::string rel = fs::relative(e.path(), src_classes, ec).generic_string();
+        if (ec || rel.empty()) continue;
+        if (!passes_jar_filters(rel, includes, excludes)) continue;
+        kept.insert(rel);
+        fs::path dst = dst_dir / rel;
+        fs::create_directories(dst.parent_path(), ec);
+        if (!fs::is_regular_file(dst, ec) || file_stat_sig(dst) != file_stat_sig(e.path())) {
+            fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
+        }
+    }
+    for (const auto& e : fs::recursive_directory_iterator(dst_dir, ec)) {
+        if (!e.is_regular_file()) continue;
+        std::string rel = fs::relative(e.path(), dst_dir, ec).generic_string();
+        if (rel == ".filter.sig") continue;
+        if (!kept.count(rel)) fs::remove(e.path(), ec);
+    }
+    std::ofstream sf(sig_file, std::ios::trunc);
+    sf << sig << "\n";
+    return sig;
+}
+
+static std::string find_longest_mod_for_path(
+    const std::string& entry,
+    const std::string& self_path,
+    const std::map<std::string, std::string>& dir_to_mod
+) {
+    std::string best_mod;
+    size_t best_len = 0;
+    for (const auto& [d_dir, d_path] : dir_to_mod) {
+        if (d_path != self_path && d_dir.size() > best_len && spinel::path_starts_with_dir(entry, d_dir)) {
+            best_len = d_dir.size();
+            best_mod = d_path;
+        }
+    }
+    return best_mod;
+}
+
 int main(int argc, char** argv) {
+    std::cout << std::unitbuf;
 #ifdef _WIN32
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -1418,6 +1539,19 @@ int main(int argc, char** argv) {
         m.custom_tasks = spinel::to_str_vec_opt(mv, "customTasks");
         m.source_dirs = spinel::to_str_vec_opt(mv, "sourceDirs");
         m.deps = spinel::to_str_vec_opt(mv, "deps");
+        if (const auto* fjs = mv.get("filteredJars"); fjs && fjs->type == spinel::JsonVal::ARR) {
+            for (const auto& fjv : fjs->arr) {
+                if (fjv.type != spinel::JsonVal::OBJ) continue;
+                FilteredJar fj;
+                fj.orig_path = fjv.get_str("origPath");
+                fj.dep = fjv.get_str("dep");
+                fj.includes = spinel::to_str_vec_opt(fjv, "includes");
+                fj.excludes = spinel::to_str_vec_opt(fjv, "excludes");
+                if (!fj.orig_path.empty() && !fj.dep.empty()) {
+                    m.filtered_jars.push_back(std::move(fj));
+                }
+            }
+        }
         m.sources = spinel::to_str_vec_opt(mv, "sources");
         m.common_sources = spinel::to_str_vec_opt(mv, "commonSources");
         m.classpath = spinel::to_str_vec_opt(mv, "classpath");
@@ -1524,26 +1658,132 @@ int main(int argc, char** argv) {
         fs::path manifest_path = mod_out / "files.manifest";
         fs::create_directories(mod_out);
 
+        // Build lookup for any filtered subproject JARs (e.g., custom Jar tasks with include/exclude rules)
+        std::map<std::string, const FilteredJar*> filtered_by_orig;
+        for (const auto& fj : m.filtered_jars) {
+            filtered_by_orig[spinel::normalize_path_cmp(fj.orig_path)] = &fj;
+        }
+
+        // Determine if compile-time Android SDK stub grafting applies to this module
+        std::string mod_stubs_android_jar;
+        std::set<std::string> mod_stubs_shims;
+        if (!m.stubs_output_jar.empty()) {
+            mod_stubs_android_jar = !m.stubs_android_jar.empty() ? m.stubs_android_jar : android_jar;
+            mod_stubs_shims.insert(m.stubs_shim_modules.begin(), m.stubs_shim_modules.end());
+        } else {
+            // Check if a target consumer in this build configures androidStubs with one of our filtered shim deps
+            for (const auto& t_mp : target_mods) {
+                auto tit = mods.find(t_mp);
+                if (tit == mods.end() || tit->second.stubs_output_jar.empty()) continue;
+                for (const auto& sm : tit->second.stubs_shim_modules) {
+                    if (std::find(m.deps.begin(), m.deps.end(), sm) != m.deps.end()) {
+                        mod_stubs_android_jar = !tit->second.stubs_android_jar.empty() ? tit->second.stubs_android_jar : android_jar;
+                        mod_stubs_shims.insert(sm);
+                    }
+                }
+            }
+        }
+        bool has_compile_android_stubs = !mod_stubs_android_jar.empty() && fs::is_regular_file(mod_stubs_android_jar);
+        fs::path android_only_jar;
+        if (has_compile_android_stubs) {
+            fs::path api_cache = default_cache_root() / "android-api-cache";
+            std::string akey = spinel::hash_str_hex(mod_stubs_android_jar + "|" + file_stat_sig(mod_stubs_android_jar));
+            android_only_jar = api_cache / ("android-only-" + akey + ".jar");
+        }
+
         std::vector<std::string> final_cp;
         std::set<std::string> seen_cp;
         std::set<std::string> sibling_compiled;
+        std::set<std::string> filtered_deps;
         for (const auto& entry : m.classpath) {
             std::string mapped = entry;
-            for (const auto& [d_dir, d_path] : dir_to_mod) {
-                if (d_path != m.path && spinel::path_starts_with_dir(entry, d_dir)) {
+            std::string norm_entry = spinel::normalize_path_cmp(entry);
+            auto fit = filtered_by_orig.find(norm_entry);
+            if (fit != filtered_by_orig.end() && mods.count(fit->second->dep)) {
+                const FilteredJar* fj = fit->second;
+                const Module& dm = mods.at(fj->dep);
+                fs::path dep_classes = out_dir / dm.safe / "classes";
+                fs::path dep_manifest = out_dir / dm.safe / "files.manifest";
+                std::error_code dep_ec;
+                filtered_deps.insert(fj->dep);
+                if (!dm.sources.empty() && fs::is_regular_file(dep_manifest, dep_ec) &&
+                    fs::is_directory(dep_classes, dep_ec) && !fs::is_empty(dep_classes, dep_ec)) {
+                    std::string fhash = spinel::hash_str_hex(spinel::hash_vec_hex(fj->includes) + "|" + spinel::hash_vec_hex(fj->excludes));
+                    fs::path filt_dir = out_dir / dm.safe / ("filtered-" + fhash);
+                    std::string fsig;
+                    {
+                        std::lock_guard<std::mutex> lk(aar_mu);
+                        fsig = sync_filtered_classes(dep_classes, dep_manifest, filt_dir, fj->includes, fj->excludes);
+                    }
+                    mapped = filt_dir.string();
+                    // If this filtered dep is an Android shim module for an androidStubs build,
+                    // graft missing Android SDK members onto the filtered shims for seamless compilation!
+                    if (has_compile_android_stubs && mod_stubs_shims.count(fj->dep)) {
+                        fs::path graft_dir = out_dir / dm.safe / ("grafted-" + fhash);
+                        fs::path gsig_file = graft_dir / ".graft.sig";
+                        std::string gsig = "v2|" + fsig + "|" + file_stat_sig(mod_stubs_android_jar);
+                        bool need_graft = !fs::is_regular_file(android_only_jar, dep_ec);
+                        if (!need_graft && fs::is_regular_file(gsig_file, dep_ec)) {
+                            std::ifstream gf(gsig_file);
+                            std::string prev;
+                            if (!std::getline(gf, prev) || prev != gsig) need_graft = true;
+                        } else {
+                            need_graft = true;
+                        }
+                        if (need_graft) {
+                            std::lock_guard<std::mutex> lk(aar_mu);
+                            bool still_need = !fs::is_regular_file(android_only_jar, dep_ec);
+                            if (!still_need && fs::is_regular_file(gsig_file, dep_ec)) {
+                                std::ifstream gf(gsig_file);
+                                std::string prev;
+                                if (!std::getline(gf, prev) || prev != gsig) still_need = true;
+                            } else {
+                                still_need = true;
+                            }
+                            if (still_need && require_worker()) {
+                                RpcResult gr = worker_rpc(port, "GRAFT_COMPILE_SHIMS", {
+                                    "ANDROID_JAR=" + mod_stubs_android_jar,
+                                    "SHIM_DIR=" + filt_dir.string(),
+                                    "OUT_DIR=" + graft_dir.string(),
+                                    "ANDROID_ONLY_JAR=" + android_only_jar.string()
+                                }, true);
+                                if (gr.code == 0) {
+                                    fs::create_directories(graft_dir, dep_ec);
+                                    std::ofstream gf(gsig_file, std::ios::trunc);
+                                    gf << gsig << "\n";
+                                }
+                            }
+                        }
+                        if (fs::is_directory(graft_dir, dep_ec) && !fs::is_empty(graft_dir, dep_ec)) {
+                            mapped = graft_dir.string();
+                            // Place live grafted shims at the front of final_cp so edits to shim modules
+                            // always take precedence over any older Gradle-generated compile API JAR.
+                            if (seen_cp.insert(mapped).second) {
+                                final_cp.insert(final_cp.begin(), mapped);
+                            }
+                        }
+                    }
+                    sibling_compiled.insert(fj->dep);
+                }
+            } else {
+                std::string d_path = find_longest_mod_for_path(entry, m.path, dir_to_mod);
+                if (!d_path.empty()) {
                     const Module& dm = mods.at(d_path);
                     fs::path dep_classes = out_dir / dm.safe / "classes";
                     fs::path dep_manifest = out_dir / dm.safe / "files.manifest";
                     std::error_code dep_ec;
+                    bool is_std_build_jar = spinel::ends_with_ci(entry, ".jar") &&
+                                            !dm.build_dir.empty() &&
+                                            spinel::path_starts_with_dir(entry, (fs::path(dm.build_dir) / "libs").string());
                     if (!dm.sources.empty() && fs::is_regular_file(dep_manifest, dep_ec) &&
                         fs::is_directory(dep_classes, dep_ec) && !fs::is_empty(dep_classes, dep_ec) &&
                         (entry.find("compile_library_classes_jar") != std::string::npos ||
                          entry.find("kotlin-classes") != std::string::npos ||
-                         entry.find("classes") != std::string::npos)) {
+                         entry.find("classes") != std::string::npos ||
+                         is_std_build_jar)) {
                         mapped = dep_classes.string();
                         sibling_compiled.insert(d_path);
                     }
-                    break;
                 }
             }
             // Unpack .aar classpath entries on demand via UNPACK_AAR into shared aar-cache
@@ -1565,6 +1805,7 @@ int main(int argc, char** argv) {
         // Append spinel-compiled outputs for any declared module deps not already present in m.classpath
         // (preserves Gradle's exact classpath precedence while supporting fresh worktrees).
         for (const auto& d_path : m.deps) {
+            if (filtered_deps.count(d_path)) continue;
             auto dit = mods.find(d_path);
             if (dit == mods.end()) continue;
             fs::path dep_classes = out_dir / dit->second.safe / "classes";
@@ -1575,6 +1816,22 @@ int main(int argc, char** argv) {
                 std::string dep_str = dep_classes.string();
                 if (seen_cp.insert(dep_str).second) final_cp.push_back(dep_str);
                 sibling_compiled.insert(d_path);
+            }
+        }
+        // Append cached android-only API jar at the very end for androidStubs modules
+        if (has_compile_android_stubs) {
+            std::error_code dep_ec;
+            if (!fs::is_regular_file(android_only_jar, dep_ec)) {
+                std::lock_guard<std::mutex> lk(aar_mu);
+                if (!fs::is_regular_file(android_only_jar, dep_ec) && require_worker()) {
+                    worker_rpc(port, "GRAFT_COMPILE_SHIMS", {
+                        "ANDROID_JAR=" + mod_stubs_android_jar,
+                        "ANDROID_ONLY_JAR=" + android_only_jar.string()
+                    }, true);
+                }
+            }
+            if (fs::is_regular_file(android_only_jar, dep_ec) && seen_cp.insert(android_only_jar.string()).second) {
+                final_cp.push_back(android_only_jar.string());
             }
         }
         {
