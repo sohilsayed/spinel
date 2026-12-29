@@ -1472,7 +1472,15 @@ int main(int argc, char** argv) {
                     std::cout << "[spinel] " << stale.size()
                               << " Gradle build file(s) changed (e.g., " << stale.front()
                               << ") -> auto-re-extracting build-graph.json...\n";
-                    if (spinel::auto_extract_graph(proj_root, get_exe_dir(), fs::path(graph_path), resolved_extract_props) == 0) {
+                    int erc = spinel::auto_extract_graph(proj_root, get_exe_dir(), fs::path(graph_path), resolved_extract_props);
+                    if (erc != 0) {
+                        std::cerr << "[spinel] Aborting build because auto-re-extract failed (fix Gradle build script errors or pass --no-autoextract).\n";
+#ifdef _WIN32
+                        WSACleanup();
+#endif
+                        return erc;
+                    }
+                    {
                         std::ifstream gf2(graph_path);
                         std::ostringstream gss2;
                         gss2 << gf2.rdbuf();
