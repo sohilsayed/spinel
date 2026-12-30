@@ -2142,9 +2142,27 @@ int main(int argc, char** argv) {
             }
             if (seen_cp.insert(mapped).second && fs::exists(mapped)) final_cp.push_back(mapped);
         }
-        // Append spinel-compiled outputs for any declared module deps not already present in m.classpath
+        // Append spinel-compiled outputs for any declared module deps (+ transitive api project deps!)
         // (preserves Gradle's exact classpath precedence while supporting fresh worktrees).
-        for (const auto& d_path : m.deps) {
+        std::vector<std::string> compile_proj_deps = m.deps;
+        if (use_native_loader && native_proj.modules.count(mp)) {
+            std::set<std::string> vis_api = {mp};
+            std::vector<std::string> stack = m.deps;
+            while (!stack.empty()) {
+                std::string dp = stack.back();
+                stack.pop_back();
+                if (!vis_api.insert(dp).second) continue;
+                auto pit = native_proj.modules.find(dp);
+                if (pit == native_proj.modules.end()) continue;
+                for (const auto& ap : pit->second.api_project_deps) {
+                    if (std::find(compile_proj_deps.begin(), compile_proj_deps.end(), ap) == compile_proj_deps.end()) {
+                        compile_proj_deps.push_back(ap);
+                    }
+                    stack.push_back(ap);
+                }
+            }
+        }
+        for (const auto& d_path : compile_proj_deps) {
             if (filtered_deps.count(d_path)) continue;
             auto dit = mods.find(d_path);
             if (dit == mods.end()) continue;
@@ -2162,6 +2180,12 @@ int main(int argc, char** argv) {
                 std::string dep_str = dep_classes.string();
                 if (seen_cp.insert(dep_str).second) final_cp.push_back(dep_str);
                 sibling_compiled.insert(d_path);
+            }
+            // Also propagate any compiled R.jar from Android library project deps (e.g. eu.kanade.tachiyomi.source.R)
+            for (const auto& dcp : dit->second.classpath) {
+                if (fs::path(dcp).filename() == "R.jar" && fs::is_regular_file(dcp, dep_ec)) {
+                    if (seen_cp.insert(dcp).second) final_cp.push_back(dcp);
+                }
             }
         }
         // Append cached android-only API jar at the very end for androidStubs modules
@@ -2254,9 +2278,38 @@ int main(int argc, char** argv) {
         for (const auto& j : eff_java_sources) {
             if (fs::path(j).filename() == "BuildConfig.java") { has_build_config = true; break; }
         }
-        if (!has_build_config && !m.ns.empty() && (!m.application_id.empty() || !m.build_config_fields.empty())) {
+        if (!has_build_config && !m.ns.empty() && (!m.application_id.empty() || !m.build_config_fields.empty() ||
+            (use_native_loader && native_proj.modules.count(mp) && native_proj.modules.at(mp).build_config_enabled))) {
             std::string bc = spinel::generate_build_config(m.ns, m.application_id, variant, m.version_code, m.version_name, m.build_config_fields, mod_out);
             if (!bc.empty()) eff_java_sources.push_back(bc);
+        }
+        // Native mode: Gradle-free in-process ViewBinding codegen
+        if (use_native_loader && native_proj.modules.count(mp)) {
+            const auto& lm = native_proj.modules.at(mp);
+            std::error_code ec;
+            if (lm.view_binding_enabled && !lm.namespace_name.empty()) {
+                fs::path main_res = lm.dir / "src" / "main" / "res";
+                fs::path vb_out = mod_out / "gen-viewbinding";
+                if (fs::is_directory(main_res, ec) && require_worker()) {
+                    RpcResult vbr = worker_rpc(port, "CODEGEN", {
+                        "ENGINE=VIEW_BINDING",
+                        "PKG=" + lm.namespace_name,
+                        "IN_DIR=" + main_res.string(),
+                        "OUT_COMMON=" + vb_out.string()
+                    }, !verbose);
+                    if (vbr.code == 0 && fs::is_directory(vb_out, ec)) {
+                        for (const auto& e : fs::recursive_directory_iterator(vb_out, ec)) {
+                            if (!ec && e.is_regular_file(ec) && e.path().extension() == ".java") {
+                                eff_java_sources.push_back(e.path().string());
+                            }
+                        }
+                        if (verbose) {
+                            std::lock_guard<std::mutex> lk(io_mu);
+                            std::cout << "  [codegen] " << mp << " " << vbr.header_line << "\n";
+                        }
+                    }
+                }
+            }
         }
         if (!m.aidl_dirs.empty()) {
             bool has_gradle_aidl = fs::is_directory(m.build_dir + "/generated/aidl_source_output_dir/" + variant + "/out");
@@ -2324,7 +2377,7 @@ int main(int argc, char** argv) {
             for (const auto& d : lm.maven_deps) {
                 if (d.config.rfind("test", 0) != 0) eff_deps.push_back(d);
             }
-            // Propagate transitive `api(...)` / `compileOnlyApi(...)` deps from project_deps (standard Gradle semantics)
+            // Propagate transitive `api(...)` / `compileOnlyApi(...)` deps AND platform BOMs from project_deps
             {
                 std::set<std::string> visited_proj = {mp};
                 std::vector<std::string> stack = lm.project_deps;
@@ -2335,16 +2388,38 @@ int main(int argc, char** argv) {
                     auto pit = native_proj.modules.find(dp);
                     if (pit == native_proj.modules.end()) continue;
                     for (const auto& d : pit->second.maven_deps) {
-                        if (d.config == "api" || d.config == "compileOnlyApi") {
+                        if (d.config == "api" || d.config == "compileOnlyApi" || d.is_platform) {
                             eff_deps.push_back(d);
                         }
                     }
                     for (const auto& nd : pit->second.project_deps) stack.push_back(nd);
                 }
             }
+            // Also seed any BOMs declared in the project's version catalogs if a versionless dep has matching group
+            {
+                bool has_versionless = false;
+                for (const auto& d : eff_deps) { if (!d.is_platform && d.version.empty()) { has_versionless = true; break; } }
+                if (has_versionless) {
+                    for (const auto& [_cn, cat] : native_proj.catalogs) {
+                        for (const auto& [_la, lib] : cat.libraries) {
+                            if (lib.name.find("bom") != std::string::npos && !lib.version.empty()) {
+                                spinel::MavenDep bd;
+                                bd.config = "implementation";
+                                bd.group = lib.group;
+                                bd.artifact = lib.name;
+                                bd.version = lib.version;
+                                bd.is_platform = true;
+                                eff_deps.push_back(std::move(bd));
+                            }
+                        }
+                    }
+                }
+            }
+            std::vector<std::string> resolved_aars;
             if (!eff_deps.empty()) {
                 bool is_android_mod = lm.is_android_app() || lm.is_android_lib() || !lm.namespace_name.empty();
                 std::vector<std::string> key_parts = {
+                    "v6",
                     is_android_mod ? "android" : "jvm",
                     offline ? "offline" : "online"
                 };
@@ -2381,6 +2456,7 @@ int main(int argc, char** argv) {
                 for (const auto& rf : resolved) {
                     std::string mapped_rf = rf;
                     if (spinel::ends_with_ci(mapped_rf, ".aar") && fs::is_regular_file(mapped_rf)) {
+                        resolved_aars.push_back(mapped_rf);
                         fs::path aar_cache = default_cache_root() / "aar-cache";
                         std::string akey = spinel::hash_str_hex(mapped_rf + "|" + file_stat_sig(mapped_rf));
                         fs::path unpacked = aar_cache / (akey + ".jar");
@@ -2401,6 +2477,125 @@ int main(int argc, char** argv) {
                 std::string stdlib = discover_kotlin_plugin_jar("kotlin-stdlib", kotlin_version);
                 if (!stdlib.empty() && seen_cp.insert(stdlib).second && fs::exists(stdlib)) {
                     final_cp.push_back(stdlib);
+                }
+            }
+            // Compile-time non-final R.java (for Android apps/libs/KMP-Android when this module has no existing R.jar)
+            bool has_r_jar = false;
+            for (const auto& cp_e : m.classpath) {
+                if (fs::path(cp_e).filename() == "R.jar") { has_r_jar = true; break; }
+            }
+            if (!has_r_jar && (lm.is_android_app() || lm.is_android_lib() || !lm.namespace_name.empty()) &&
+                !lm.namespace_name.empty() && require_worker()) {
+                std::error_code ec;
+                fs::path r_out = mod_out / "gen-r";
+                std::vector<std::string> r_req = {
+                    "ENGINE=R_CLASS",
+                    "PKG=" + lm.namespace_name,
+                    "OUT_COMMON=" + r_out.string()
+                };
+                for (const auto& rd : lm.res_dirs) {
+                    if (fs::is_directory(rd, ec)) r_req.push_back("ARG=RES_DIR=" + rd);
+                }
+                // Generically include any already-generated res dirs under build/generated/
+                if (fs::is_directory(lm.dir / "build" / "generated", ec)) {
+                    for (auto it = fs::recursive_directory_iterator(lm.dir / "build" / "generated", ec);
+                         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+                        if (!ec && it->is_directory(ec) && it->path().filename() == "res") {
+                            r_req.push_back("ARG=RES_DIR=" + it->path().string());
+                            it.disable_recursion_pending();
+                        }
+                    }
+                }
+                // Generic Android 13+ localeConfig & AboutLibraries fallback res when Gradle hasn't generated them yet
+                if (lm.is_android_app()) {
+                    fs::path synth_res = mod_out / "gen-res";
+                    bool has_synth = false;
+                    if (lm.has_plugin("aboutlibraries")) {
+                        fs::path ab_json = synth_res / "raw" / "aboutlibraries.json";
+                        if (!fs::is_regular_file(ab_json, ec)) {
+                            fs::create_directories(ab_json.parent_path(), ec);
+                            std::ofstream ofs(ab_json);
+                            ofs << "{\"libraries\":[]}\n";
+                        }
+                        has_synth = true;
+                    }
+                    if (!lm.manifest_file.empty() && fs::is_regular_file(lm.manifest_file, ec)) {
+                        std::string mxml = spinel::pl_read_file(lm.manifest_file);
+                        if (mxml.find("@xml/locales_config") != std::string::npos) {
+                            fs::path lc_xml = synth_res / "xml" / "locales_config.xml";
+                            if (!fs::is_regular_file(lc_xml, ec)) {
+                                fs::create_directories(lc_xml.parent_path(), ec);
+                                std::set<std::string> locales = {"en"};
+                                // Scan res/values-* & dep MOKO res/values-* for real BCP-47 locale tags
+                                auto scan_locales = [&](const fs::path& rdir) {
+                                    if (!fs::is_directory(rdir, ec)) return;
+                                    for (const auto& e : fs::directory_iterator(rdir, ec)) {
+                                        if (ec || !e.is_directory(ec)) continue;
+                                        std::string dn = e.path().filename().string();
+                                        if (dn.rfind("values-", 0) == 0 && dn.size() > 7) {
+                                            std::string tag = dn.substr(7);
+                                            if (tag.rfind("b+", 0) == 0) {
+                                                tag = tag.substr(2);
+                                                for (char& c : tag) if (c == '+') c = '-';
+                                                locales.insert(tag);
+                                            } else if (tag.size() == 2 || (tag.size() == 6 && tag[2] == '-' && tag[3] == 'r')) {
+                                                if (tag.size() == 6) tag = tag.substr(0, 2) + "-" + tag.substr(4);
+                                                locales.insert(tag);
+                                            }
+                                        }
+                                    }
+                                };
+                                for (const auto& rd : lm.res_dirs) scan_locales(rd);
+                                for (const auto& dp : compile_proj_deps) {
+                                    auto dlit = native_proj.modules.find(dp);
+                                    if (dlit != native_proj.modules.end()) {
+                                        for (const auto& rd : dlit->second.res_dirs) scan_locales(rd);
+                                        scan_locales(dlit->second.dir / "build" / "generated" / "moko-resources" / "androidMain" / "res");
+                                    }
+                                }
+                                std::ofstream ofs(lc_xml);
+                                ofs << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                                    << "<locale-config xmlns:android=\"http://schemas.android.com/apk/res/android\">\n";
+                                for (const auto& loc : locales) {
+                                    ofs << "    <locale android:name=\"" << loc << "\"/>\n";
+                                }
+                                ofs << "</locale-config>\n";
+                            }
+                            has_synth = true;
+                        }
+                    }
+                    if (has_synth) r_req.push_back("ARG=RES_DIR=" + synth_res.string());
+                }
+                if (lm.is_android_app()) {
+                    // Include transitive project dep res dirs + generated MOKO androidMain/res dirs
+                    for (const auto& dp : compile_proj_deps) {
+                        auto dlit = native_proj.modules.find(dp);
+                        if (dlit != native_proj.modules.end()) {
+                            for (const auto& rd : dlit->second.res_dirs) {
+                                if (fs::is_directory(rd, ec)) r_req.push_back("ARG=RES_DIR=" + rd);
+                            }
+                            fs::path moko_res = dlit->second.dir / "build" / "generated" / "moko-resources" / "androidMain" / "res";
+                            if (fs::is_directory(moko_res, ec)) r_req.push_back("ARG=RES_DIR=" + moko_res.string());
+                        }
+                    }
+                    // Also include all AARs from resolved deps for merged R + per-AAR R.java (e.g. androidx.appcompat.R)
+                    for (const auto& aar_p : resolved_aars) {
+                        r_req.push_back("ARG=AAR=" + aar_p);
+                    }
+                }
+                RpcResult rr = worker_rpc(port, "CODEGEN", r_req, !verbose);
+                if (rr.code == 0 && fs::is_directory(r_out, ec)) {
+                    for (const auto& e : fs::recursive_directory_iterator(r_out, ec)) {
+                        if (!ec && e.is_regular_file(ec) && e.path().extension() == ".java") {
+                            std::string rp = e.path().string();
+                            eff_java_sources.push_back(rp);
+                            all_srcs.push_back(rp);
+                        }
+                    }
+                    if (verbose) {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        std::cout << "  [codegen] " << mp << " " << rr.header_line << "\n";
+                    }
                 }
             }
         }
@@ -2517,9 +2712,16 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Pack compiled classes into a single sequential STORED JAR so downstream modules avoid HDD tiny-file seeks
+        // Pack compiled classes into a single sequential STORED JAR only when downstream modules depend on this module
+        bool has_downstream = false;
+        for (const auto& [_om, omod] : mods) {
+            if (std::find(omod.deps.begin(), omod.deps.end(), mp) != omod.deps.end()) {
+                has_downstream = true;
+                break;
+            }
+        }
         fs::path mod_classes_jar = mod_out / "classes.jar";
-        if (fs::is_directory(classes_dir) && !fs::is_empty(classes_dir)) {
+        if (has_downstream && fs::is_directory(classes_dir) && !fs::is_empty(classes_dir)) {
             worker_rpc(port, "PACK_CLASSES_JAR", {
                 "SRC_DIR=" + classes_dir.string(),
                 "OUT_JAR=" + mod_classes_jar.string()

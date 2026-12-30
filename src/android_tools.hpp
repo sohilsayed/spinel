@@ -618,16 +618,29 @@ inline std::string generate_build_config(
     if (!version_name.empty()) {
         ss << "  public static final String VERSION_NAME = \"" << version_name << "\";\n";
     }
+    // Deduplicate extra_fields by name (last value wins, e.g. debug overrides defaultConfig)
+    std::vector<std::string> field_order;
+    std::map<std::string, std::pair<std::string, std::string>> field_map;
     for (const auto& f : extra_fields) {
-        // Format: "type|name|value"
         size_t p1 = f.find('|');
         size_t p2 = (p1 == std::string::npos) ? std::string::npos : f.find('|', p1 + 1);
         if (p1 != std::string::npos && p2 != std::string::npos) {
             std::string ftype = f.substr(0, p1);
             std::string fname = f.substr(p1 + 1, p2 - p1 - 1);
             std::string fval = f.substr(p2 + 1);
-            ss << "  public static final " << ftype << " " << fname << " = " << fval << ";\n";
+            if (ftype == "String") {
+                // Ensure valid Java string literal
+                if (fval.size() < 2 || fval.front() != '"' || fval.back() != '"') {
+                    fval = "\"" + fval + "\"";
+                }
+            }
+            if (!field_map.count(fname)) field_order.push_back(fname);
+            field_map[fname] = {ftype, fval};
         }
+    }
+    for (const auto& fname : field_order) {
+        const auto& [ftype, fval] = field_map[fname];
+        ss << "  public static final " << ftype << " " << fname << " = " << fval << ";\n";
     }
     ss << "}\n";
     std::string content = ss.str();

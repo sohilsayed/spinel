@@ -377,4 +377,473 @@ public final class CodegenRunner {
         }
         Files.writeString(file, content, StandardCharsets.UTF_8);
     }
+
+    // -------------------------------------------------------------------------
+    // Native Gradle-free Android ViewBinding generator (layout XML -> *Binding.java)
+    // -------------------------------------------------------------------------
+    public static Result runViewBinding(Path resDir, String pkg, Path outJavaDir) {
+        if (!Files.isDirectory(resDir) || pkg == null || pkg.isEmpty()) {
+            return new Result(0, "no res dir or pkg");
+        }
+        try {
+            // Collect all layout XMLs grouped by base layout name (handles layout/, layout-land/, etc.)
+            LinkedHashMap<String, List<Path>> layouts = new LinkedHashMap<>();
+            try (Stream<Path> dirs = Files.list(resDir)) {
+                for (Path d : dirs.filter(Files::isDirectory).sorted().toList()) {
+                    String dn = d.getFileName().toString();
+                    if (!dn.equals("layout") && !dn.startsWith("layout-")) continue;
+                    try (Stream<Path> files = Files.list(d)) {
+                        for (Path f : files.filter(Files::isRegularFile).sorted().toList()) {
+                            String fn = f.getFileName().toString();
+                            if (!fn.endsWith(".xml")) continue;
+                            String base = fn.substring(0, fn.length() - 4);
+                            layouts.computeIfAbsent(base, k -> new ArrayList<>()).add(f);
+                        }
+                    }
+                }
+            }
+            if (layouts.isEmpty()) return new Result(0, "0 layouts");
+
+            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+            dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+
+            Path pkgDir = outJavaDir.resolve(pkg.replace('.', '/')).resolve("databinding");
+            Files.createDirectories(pkgDir);
+            int generated = 0;
+
+            for (var entry : layouts.entrySet()) {
+                String layoutName = entry.getKey();
+                String className = toCamelCase(layoutName, true) + "Binding";
+                String rootType = null;
+                boolean isMerge = false;
+                // idCamel -> Java view type
+                LinkedHashMap<String, String> fields = new LinkedHashMap<>();
+                // idCamel -> raw id name (snake_case)
+                LinkedHashMap<String, String> rawIds = new LinkedHashMap<>();
+                // idCamel names that belong to the root element itself
+                HashSet<String> rootFieldIds = new HashSet<>();
+
+                for (Path xmlFile : entry.getValue()) {
+                    Document doc = dbf.newDocumentBuilder().parse(xmlFile.toFile());
+                    Element root = doc.getDocumentElement();
+                    if (root == null) continue;
+                    String rTag = root.getTagName();
+                    if ("layout".equals(rTag)) {
+                        // DataBinding wrapper: find first child element that isn't <data>
+                        NodeList nl = root.getChildNodes();
+                        for (int i = 0; i < nl.getLength(); i++) {
+                            if (nl.item(i) instanceof Element ce && !"data".equals(ce.getTagName())) {
+                                root = ce;
+                                rTag = ce.getTagName();
+                                break;
+                            }
+                        }
+                    }
+                    if ("merge".equals(rTag)) {
+                        isMerge = true;
+                        rootType = "android.view.View";
+                    } else {
+                        String rt = resolveAndroidViewType(rTag, root, pkg);
+                        if (rootType == null) rootType = rt;
+                        else if (!rootType.equals(rt)) rootType = "android.view.View";
+                    }
+                    collectViewBindingFields(root, pkg, fields, rawIds, rootFieldIds, !isMerge);
+                }
+                if (rootType == null) rootType = "android.view.View";
+
+                StringBuilder sb = new StringBuilder(2048);
+                sb.append("package ").append(pkg).append(".databinding;\n\n")
+                  .append("import android.view.LayoutInflater;\n")
+                  .append("import android.view.View;\n")
+                  .append("import android.view.ViewGroup;\n")
+                  .append("import androidx.annotation.NonNull;\n")
+                  .append("import androidx.annotation.Nullable;\n")
+                  .append("import androidx.viewbinding.ViewBinding;\n")
+                  .append("import ").append(pkg).append(".R;\n\n")
+                  .append("public final class ").append(className).append(" implements ViewBinding {\n")
+                  .append("  @NonNull private final ").append(rootType).append(" rootView;\n");
+                for (var fe : fields.entrySet()) {
+                    sb.append("  @NonNull public final ").append(fe.getValue()).append(" ").append(fe.getKey()).append(";\n");
+                }
+                sb.append("\n  private ").append(className).append("(@NonNull ").append(rootType).append(" rootView");
+                for (var fe : fields.entrySet()) {
+                    sb.append(", @NonNull ").append(fe.getValue()).append(" ").append(fe.getKey());
+                }
+                sb.append(") {\n    this.rootView = rootView;\n");
+                for (String k : fields.keySet()) {
+                    sb.append("    this.").append(k).append(" = ").append(k).append(";\n");
+                }
+                sb.append("  }\n\n")
+                  .append("  @Override @NonNull public ").append(rootType).append(" getRoot() {\n")
+                  .append("    return rootView;\n  }\n\n");
+
+                if (isMerge) {
+                    sb.append("  @NonNull public static ").append(className)
+                      .append(" inflate(@NonNull LayoutInflater inflater, @NonNull ViewGroup parent) {\n")
+                      .append("    inflater.inflate(R.layout.").append(sanitizeKotlinId(layoutName)).append(", parent);\n")
+                      .append("    return bind(parent);\n  }\n\n");
+                } else {
+                    sb.append("  @NonNull public static ").append(className)
+                      .append(" inflate(@NonNull LayoutInflater inflater) {\n")
+                      .append("    return inflate(inflater, null, false);\n  }\n\n")
+                      .append("  @NonNull public static ").append(className)
+                      .append(" inflate(@NonNull LayoutInflater inflater, @Nullable ViewGroup parent, boolean attachToParent) {\n")
+                      .append("    View root = inflater.inflate(R.layout.").append(sanitizeKotlinId(layoutName)).append(", parent, false);\n")
+                      .append("    if (attachToParent && parent != null) { parent.addView(root); }\n")
+                      .append("    return bind(root);\n  }\n\n");
+                }
+
+                sb.append("  @NonNull public static ").append(className).append(" bind(@NonNull View rootView) {\n");
+                for (var fe : fields.entrySet()) {
+                    String fname = fe.getKey();
+                    String ftype = fe.getValue();
+                    String rid = rawIds.get(fname);
+                    if (rootFieldIds.contains(fname)) {
+                        sb.append("    ").append(ftype).append(" ").append(fname)
+                          .append(" = (").append(ftype).append(") rootView;\n");
+                    } else if (ftype.endsWith("Binding")) {
+                        sb.append("    View v_").append(fname).append(" = rootView.findViewById(R.id.").append(rid).append(");\n")
+                          .append("    ").append(ftype).append(" ").append(fname).append(" = ").append(ftype).append(".bind(v_").append(fname).append(");\n");
+                    } else {
+                        sb.append("    ").append(ftype).append(" ").append(fname)
+                          .append(" = (").append(ftype).append(") rootView.findViewById(R.id.").append(rid).append(");\n");
+                    }
+                }
+                sb.append("    return new ").append(className).append("((").append(rootType).append(") rootView");
+                for (String k : fields.keySet()) sb.append(", ").append(k);
+                sb.append(");\n  }\n}\n");
+
+                writeIfChanged(pkgDir.resolve(className + ".java"), sb.toString());
+                generated++;
+            }
+            return new Result(0, "generated " + generated + " ViewBinding classes");
+        } catch (Throwable t) {
+            Result r = new Result(1, "VIEW_BINDING error: " + t.getMessage());
+            r.logs.add(t.toString());
+            return r;
+        }
+    }
+
+    private static void collectViewBindingFields(
+            Element el, String pkg,
+            LinkedHashMap<String, String> fields,
+            LinkedHashMap<String, String> rawIds,
+            HashSet<String> rootFieldIds,
+            boolean isRoot
+    ) {
+        String idAttr = el.getAttribute("android:id");
+        if (idAttr != null && !idAttr.isEmpty()) {
+            String rawId = extractResourceIdName(idAttr);
+            if (rawId != null && !rawId.isEmpty()) {
+                String camel = toCamelCase(rawId, false);
+                if (!camel.equals("rootView")) {
+                    String vtype = resolveAndroidViewType(el.getTagName(), el, pkg);
+                    String prev = fields.get(camel);
+                    if (prev == null) fields.put(camel, vtype);
+                    else if (!prev.equals(vtype)) fields.put(camel, "android.view.View");
+                    rawIds.put(camel, rawId);
+                    if (isRoot) rootFieldIds.add(camel);
+                }
+            }
+        }
+        NodeList children = el.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            if (children.item(i) instanceof Element ce) {
+                collectViewBindingFields(ce, pkg, fields, rawIds, rootFieldIds, false);
+            }
+        }
+    }
+
+    private static String extractResourceIdName(String attr) {
+        int slash = attr.indexOf('/');
+        if (slash < 0 || slash + 1 >= attr.length()) return null;
+        if (!attr.startsWith("@+id/") && !attr.startsWith("@id/")) return null;
+        return attr.substring(slash + 1).trim();
+    }
+
+    private static String resolveAndroidViewType(String tag, Element el, String pkg) {
+        if (tag == null || tag.isEmpty()) return "android.view.View";
+        if (tag.equals("include")) {
+            String layout = el.getAttribute("layout");
+            if (layout != null && layout.startsWith("@layout/")) {
+                return pkg + ".databinding." + toCamelCase(layout.substring(8), true) + "Binding";
+            }
+            return "android.view.View";
+        }
+        if (tag.equals("view")) {
+            String cls = el.getAttribute("class");
+            return (cls != null && !cls.isEmpty()) ? cls.replace('$', '.') : "android.view.View";
+        }
+        if (tag.equals("fragment") || tag.equals("merge") || tag.equals("requestFocus") || tag.equals("tag")) {
+            return "android.view.View";
+        }
+        if (tag.indexOf('.') >= 0) return tag.replace('$', '.');
+        if (tag.equals("View") || tag.equals("ViewStub") || tag.equals("SurfaceView") || tag.equals("TextureView")) {
+            return "android.view." + tag;
+        }
+        if (tag.equals("WebView")) return "android.webkit.WebView";
+        return "android.widget." + tag;
+    }
+
+    private static String toCamelCase(String snake, boolean upperFirst) {
+        StringBuilder sb = new StringBuilder(snake.length());
+        boolean cap = upperFirst;
+        for (int i = 0; i < snake.length(); i++) {
+            char c = snake.charAt(i);
+            if (c == '_' || c == '-' || c == '.') {
+                cap = true;
+            } else if (cap) {
+                sb.append(Character.toUpperCase(c));
+                cap = false;
+            } else {
+                sb.append(c);
+            }
+        }
+        String s = sb.toString();
+        if (s.isEmpty() || Character.isDigit(s.charAt(0))) s = "_" + s;
+        return s;
+    }
+
+    // -------------------------------------------------------------------------
+    // Fast Gradle-free Android R.java generator (non-final IDs, AGP 8+ compatible)
+    // Scans res/ dirs + dependency AAR R.txt files in ~50 ms for compile-time R.class
+    // -------------------------------------------------------------------------
+    public static Result runRClass(List<Path> resDirs, List<Path> rTxtFiles, List<Path> aarFiles, String pkg, Path outJavaDir) {
+        if (pkg == null || pkg.isEmpty()) return new Result(1, "R_CLASS requires PKG=");
+        try {
+            // resType -> set of field names (int)
+            LinkedHashMap<String, LinkedHashSet<String>> intRes = new LinkedHashMap<>();
+            // styleable array names (int[])
+            LinkedHashSet<String> styleableArrays = new LinkedHashSet<>();
+
+            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+            dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+
+            // 1. Scan res/ directories
+            for (Path rd : resDirs) {
+                if (rd == null || !Files.isDirectory(rd)) continue;
+                try (Stream<Path> subdirs = Files.list(rd)) {
+                    for (Path sd : subdirs.filter(Files::isDirectory).toList()) {
+                        String dn = sd.getFileName().toString();
+                        int dash = dn.indexOf('-');
+                        String baseType = (dash > 0) ? dn.substring(0, dash) : dn;
+                        try (Stream<Path> files = Files.list(sd)) {
+                            for (Path f : files.filter(Files::isRegularFile).toList()) {
+                                String fn = f.getFileName().toString();
+                                if (baseType.equals("values")) {
+                                    if (fn.endsWith(".xml")) parseValuesResXml(f, dbf, intRes, styleableArrays);
+                                } else {
+                                    // File-based resource: drawable, mipmap, layout, menu, xml, raw, anim, font, color, etc.
+                                    String name = stripResExtension(fn);
+                                    if (!name.isEmpty()) {
+                                        intRes.computeIfAbsent(baseType, k -> new LinkedHashSet<>()).add(sanitizeRName(name));
+                                    }
+                                    if (fn.endsWith(".xml")) {
+                                        scanXmlIds(f, intRes.computeIfAbsent("id", k -> new LinkedHashSet<>()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Parse standalone R.txt files
+            for (Path rt : rTxtFiles) {
+                if (rt == null || !Files.isRegularFile(rt)) continue;
+                parseRTxtLines(Files.readAllLines(rt, StandardCharsets.UTF_8), intRes, styleableArrays);
+            }
+
+            // 3. Parse R.txt + AndroidManifest.xml directly from dependency .aar files
+            // Also emit <aarPkg>/R.java for each library AAR so references like androidx.appcompat.R resolve!
+            LinkedHashMap<String, LinkedHashMap<String, LinkedHashSet<String>>> aarIntRes = new LinkedHashMap<>();
+            LinkedHashMap<String, LinkedHashSet<String>> aarStyleables = new LinkedHashMap<>();
+            for (Path aar : aarFiles) {
+                if (aar == null || !Files.isRegularFile(aar)) continue;
+                try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(aar.toFile())) {
+                    java.util.zip.ZipEntry rEntry = zf.getEntry("R.txt");
+                    if (rEntry == null) continue;
+                    List<String> lines = new ArrayList<>();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(zf.getInputStream(rEntry), StandardCharsets.UTF_8))) {
+                        String ln;
+                        while ((ln = br.readLine()) != null) lines.add(ln);
+                    }
+                    if (lines.isEmpty()) continue;
+                    // Merge into main app/module R
+                    parseRTxtLines(lines, intRes, styleableArrays);
+                    // Extract AAR package from AndroidManifest.xml
+                    java.util.zip.ZipEntry mEntry = zf.getEntry("AndroidManifest.xml");
+                    if (mEntry != null) {
+                        String mXml = new String(zf.getInputStream(mEntry).readAllBytes(), StandardCharsets.UTF_8);
+                        String aarPkg = extractManifestPackage(mXml);
+                        if (!aarPkg.isEmpty() && !aarPkg.equals(pkg)) {
+                            parseRTxtLines(lines,
+                                aarIntRes.computeIfAbsent(aarPkg, k -> new LinkedHashMap<>()),
+                                aarStyleables.computeIfAbsent(aarPkg, k -> new LinkedHashSet<>()));
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // 4. Emit main <outJavaDir>/<pkg>/R.java + per-AAR <aarPkg>/R.java
+            int totalEntries = writeRJava(outJavaDir, pkg, intRes, styleableArrays);
+            int aarRCount = 0;
+            for (var ae : aarIntRes.entrySet()) {
+                writeRJava(outJavaDir, ae.getKey(), ae.getValue(), aarStyleables.getOrDefault(ae.getKey(), new LinkedHashSet<>()));
+                aarRCount++;
+            }
+            return new Result(0, "generated R.java (" + totalEntries + " entries, +" + aarRCount + " AAR R classes)");
+        } catch (Throwable t) {
+            Result r = new Result(1, "R_CLASS error: " + t.getMessage());
+            r.logs.add(t.toString());
+            return r;
+        }
+    }
+
+    private static void parseRTxtLines(
+            List<String> lines,
+            LinkedHashMap<String, LinkedHashSet<String>> intRes,
+            LinkedHashSet<String> styleableArrays
+    ) {
+        for (String line : lines) {
+            String t = line.trim();
+            if (t.isEmpty()) continue;
+            String[] parts = t.split("\\s+");
+            if (parts.length < 3) continue;
+            if (parts[0].equals("int")) {
+                intRes.computeIfAbsent(parts[1], k -> new LinkedHashSet<>()).add(sanitizeRName(parts[2]));
+            } else if (parts[0].equals("int[]") && parts[1].equals("styleable")) {
+                styleableArrays.add(sanitizeRName(parts[2]));
+            }
+        }
+    }
+
+    private static String extractManifestPackage(String xml) {
+        int p = xml.indexOf("package=\"");
+        if (p < 0) return "";
+        int s = p + 9;
+        int e = xml.indexOf('"', s);
+        return (e > s) ? xml.substring(s, e).trim() : "";
+    }
+
+    private static int writeRJava(
+            Path outJavaDir, String pkg,
+            LinkedHashMap<String, LinkedHashSet<String>> intRes,
+            LinkedHashSet<String> styleableArrays
+    ) throws IOException {
+        Path rFile = outJavaDir.resolve(pkg.replace('.', '/')).resolve("R.java");
+        Files.createDirectories(rFile.getParent());
+        StringBuilder sb = new StringBuilder(65536);
+        sb.append("package ").append(pkg).append(";\n\npublic final class R {\n");
+        int nextId = 0x7f010001;
+        int totalEntries = 0;
+
+        for (String std : new String[]{"anim", "array", "attr", "bool", "color", "dimen", "drawable", "font", "id", "integer", "layout", "menu", "mipmap", "plurals", "raw", "string", "style", "styleable", "xml"}) {
+            intRes.putIfAbsent(std, new LinkedHashSet<>());
+        }
+
+        for (var e : intRes.entrySet()) {
+            String type = e.getKey();
+            if (!type.matches("[a-zA-Z_][a-zA-Z0-9_]*")) continue;
+            sb.append("  public static final class ").append(type).append(" {\n");
+            if (type.equals("styleable")) {
+                for (String arr : styleableArrays) {
+                    sb.append("    public static int[] ").append(arr).append(" = new int[0];\n");
+                    totalEntries++;
+                }
+            }
+            for (String name : e.getValue()) {
+                if (type.equals("styleable") && styleableArrays.contains(name)) continue;
+                sb.append("    public static int ").append(name).append(" = ").append(nextId++).append(";\n");
+                totalEntries++;
+            }
+            sb.append("  }\n");
+        }
+        sb.append("}\n");
+        writeIfChanged(rFile, sb.toString());
+        return totalEntries;
+    }
+
+    private static void parseValuesResXml(
+            Path xmlFile, DocumentBuilderFactory dbf,
+            LinkedHashMap<String, LinkedHashSet<String>> intRes,
+            LinkedHashSet<String> styleableArrays
+    ) {
+        try {
+            Document doc = dbf.newDocumentBuilder().parse(xmlFile.toFile());
+            Element root = doc.getDocumentElement();
+            if (root == null) return;
+            NodeList children = root.getChildNodes();
+            for (int i = 0; i < children.getLength(); i++) {
+                if (!(children.item(i) instanceof Element el)) continue;
+                String tag = el.getTagName();
+                String name = el.getAttribute("name");
+                if (name == null || name.isEmpty()) continue;
+                String sname = sanitizeRName(name);
+                if (tag.equals("item")) {
+                    String type = el.getAttribute("type");
+                    if (type != null && !type.isEmpty()) {
+                        intRes.computeIfAbsent(type, k -> new LinkedHashSet<>()).add(sname);
+                    }
+                } else if (tag.equals("string-array") || tag.equals("integer-array") || tag.equals("array")) {
+                    intRes.computeIfAbsent("array", k -> new LinkedHashSet<>()).add(sname);
+                } else if (tag.equals("declare-styleable")) {
+                    styleableArrays.add(sname);
+                    NodeList attrs = el.getElementsByTagName("attr");
+                    for (int j = 0; j < attrs.getLength(); j++) {
+                        if (attrs.item(j) instanceof Element ael) {
+                            String aname = ael.getAttribute("name");
+                            if (aname != null && !aname.isEmpty()) {
+                                String cleanA = sanitizeRName(aname);
+                                intRes.computeIfAbsent("styleable", k -> new LinkedHashSet<>()).add(sname + "_" + cleanA);
+                                if (!aname.contains(":")) {
+                                    intRes.computeIfAbsent("attr", k -> new LinkedHashSet<>()).add(cleanA);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    intRes.computeIfAbsent(tag, k -> new LinkedHashSet<>()).add(sname);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static void scanXmlIds(Path xmlFile, LinkedHashSet<String> ids) {
+        try {
+            String txt = Files.readString(xmlFile, StandardCharsets.UTF_8);
+            int p = 0;
+            while ((p = txt.indexOf("@+id/", p)) >= 0) {
+                int s = p + 5;
+                int e = s;
+                while (e < txt.length()) {
+                    char c = txt.charAt(e);
+                    if (Character.isLetterOrDigit(c) || c == '_' || c == '.' || c == '-') e++;
+                    else break;
+                }
+                if (e > s) ids.add(sanitizeRName(txt.substring(s, e)));
+                p = e;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static String stripResExtension(String fn) {
+        if (fn.endsWith(".9.png")) return fn.substring(0, fn.length() - 6);
+        int dot = fn.lastIndexOf('.');
+        return (dot > 0) ? fn.substring(0, dot) : fn;
+    }
+
+    private static String sanitizeRName(String raw) {
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (Character.isLetterOrDigit(c) || c == '_') sb.append(c);
+            else sb.append('_');
+        }
+        String s = sb.toString();
+        if (s.isEmpty() || Character.isDigit(s.charAt(0))) s = "_" + s;
+        return s;
+    }
 }

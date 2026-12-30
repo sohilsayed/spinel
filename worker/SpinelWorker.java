@@ -413,6 +413,7 @@ public class SpinelWorker {
 
         AtomicLong lastActivityMs = new AtomicLong(System.currentTimeMillis());
         AtomicBoolean shutdownRequested = new AtomicBoolean(false);
+        Map<String, MavenResolver> resolverCache = new ConcurrentHashMap<>();
         int poolSize = Math.max(2, Math.min(3, Runtime.getRuntime().availableProcessors() / 3));
         ExecutorService pool = Executors.newFixedThreadPool(poolSize);
 
@@ -1158,6 +1159,19 @@ public class SpinelWorker {
                                 cr = CodegenRunner.runComposeResources(spinelHome, repos, version, pkg, inDir, outCommon);
                             } else if (engine.equals("KSP")) {
                                 cr = CodegenRunner.runKspStandalone(spinelHome, repos, version, extraArgs);
+                            } else if (engine.equals("VIEW_BINDING") && inDir != null && outCommon != null) {
+                                cr = CodegenRunner.runViewBinding(inDir, pkg, outCommon);
+                            } else if (engine.equals("R_CLASS") && outCommon != null) {
+                                List<Path> rDirs = new ArrayList<>();
+                                if (inDir != null) rDirs.add(inDir);
+                                List<Path> rTxts = new ArrayList<>();
+                                List<Path> aarFiles = new ArrayList<>();
+                                for (String a : extraArgs) {
+                                    if (a.startsWith("RES_DIR=")) rDirs.add(Paths.get(a.substring(8)));
+                                    else if (a.startsWith("R_TXT=")) rTxts.add(Paths.get(a.substring(6)));
+                                    else if (a.startsWith("AAR=")) aarFiles.add(Paths.get(a.substring(4)));
+                                }
+                                cr = CodegenRunner.runRClass(rDirs, rTxts, aarFiles, pkg, outCommon);
                             } else {
                                 cr = new CodegenRunner.Result(1, "Unsupported or incomplete CODEGEN request: " + engine);
                             }
@@ -1251,7 +1265,11 @@ public class SpinelWorker {
                                     spinelHome = Paths.get(System.getProperty("user.home", ".")).resolve(".spinel");
                                 }
                             }
-                            MavenResolver resolver = new MavenResolver(spinelHome, repos, offline);
+                            String cacheKey = spinelHome.toAbsolutePath() + "|" + offline + "|" + String.join(",", repos);
+                            final Path fHome = spinelHome;
+                            final boolean fOffline = offline;
+                            final List<String> fRepos = new ArrayList<>(repos);
+                            MavenResolver resolver = resolverCache.computeIfAbsent(cacheKey, k -> new MavenResolver(fHome, fRepos, fOffline));
                             MavenResolver.ResolveResult r = resolver.resolve(roots, platform, scope);
                             long ms = (System.nanoTime() - t0) / 1_000_000L;
                             out.println("CODE=0 MS=" + ms

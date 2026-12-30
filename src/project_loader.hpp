@@ -69,6 +69,7 @@ struct LoadedModule {
     std::vector<std::string> free_compiler_args;
     std::vector<std::string> run_jvm_args;
     std::vector<std::string> project_deps;        // ":other"
+    std::vector<std::string> api_project_deps;    // ":other" declared via api(...)
     std::vector<std::string> test_project_deps;
     std::vector<MavenDep> maven_deps;
     std::vector<std::string> source_dirs;
@@ -82,10 +83,16 @@ struct LoadedModule {
     std::string kmp_jvm_target_name;              // e.g. "desktop" for jvm("desktop"), else "jvm"
     std::string moko_res_pkg;                     // from multiplatformResources { resourcesPackage = ... }
     std::string moko_res_class;                   // from multiplatformResources { resourcesClassName = ... }
+    bool build_config_enabled = false;
+    bool view_binding_enabled = false;
 
     bool has_plugin(const std::string& id_substr) const {
+        std::string needle = id_substr;
+        for (char& c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         for (const auto& p : plugins) {
-            if (p.find(id_substr) != std::string::npos) return true;
+            std::string pl = p;
+            for (char& c : pl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (pl.find(needle) != std::string::npos) return true;
         }
         return false;
     }
@@ -284,11 +291,12 @@ inline std::vector<std::string> extract_quoted_strings(const std::string& s) {
 }
 
 // Find all calls of `fn(...)` at any depth and return their inner argument substrings.
-inline std::vector<std::string> extract_call_args(const std::string& src, const std::string& fn) {
+inline std::vector<std::string> extract_call_args(const std::string& src, const std::string& fn, bool allow_dot = false) {
     std::vector<std::string> out;
     size_t pos = 0;
     while ((pos = src.find(fn, pos)) != std::string::npos) {
-        bool left_ok = (pos == 0) || (!std::isalnum(static_cast<unsigned char>(src[pos - 1])) && src[pos - 1] != '_' && src[pos - 1] != '.');
+        bool left_ok = (pos == 0) || (!std::isalnum(static_cast<unsigned char>(src[pos - 1])) &&
+                                      src[pos - 1] != '_' && (allow_dot || src[pos - 1] != '.'));
         size_t after = pos + fn.size();
         size_t p = after;
         while (p < src.size() && (src[p] == ' ' || src[p] == '\t')) ++p;
@@ -582,12 +590,14 @@ inline void resolve_dependency_expr(
     const std::string& raw_expr,
     const std::map<std::string, VersionCatalog>& catalogs,
     std::vector<std::string>& proj_deps,
+    std::vector<std::string>& api_proj_deps,
     std::vector<std::string>& test_proj_deps,
     std::vector<MavenDep>& maven_deps
 ) {
     std::string expr = pl_trim(raw_expr);
     if (expr.empty()) return;
     bool is_test_cfg = (cfg.rfind("test", 0) == 0 || cfg.rfind("androidTest", 0) == 0);
+    bool is_api_cfg = (cfg == "api" || cfg == "compileOnlyApi");
     bool is_platform = false;
     bool is_enforced = false;
     if (expr.rfind("project.dependencies.enforcedPlatform(", 0) == 0) {
@@ -626,6 +636,9 @@ inline void resolve_dependency_expr(
             if (!p.empty() && p[0] != ':') p = ":" + p;
             auto& dst = is_test_cfg ? test_proj_deps : proj_deps;
             if (std::find(dst.begin(), dst.end(), p) == dst.end()) dst.push_back(p);
+            if (!is_test_cfg && is_api_cfg && std::find(api_proj_deps.begin(), api_proj_deps.end(), p) == api_proj_deps.end()) {
+                api_proj_deps.push_back(p);
+            }
         }
         return;
     }
@@ -643,6 +656,9 @@ inline void resolve_dependency_expr(
         std::string p = typesafe_accessor_to_project_path(acc);
         auto& dst = is_test_cfg ? test_proj_deps : proj_deps;
         if (std::find(dst.begin(), dst.end(), p) == dst.end()) dst.push_back(p);
+        if (!is_test_cfg && is_api_cfg && std::find(api_proj_deps.begin(), api_proj_deps.end(), p) == api_proj_deps.end()) {
+            api_proj_deps.push_back(p);
+        }
         return;
     }
 
@@ -868,13 +884,13 @@ inline void parse_dependencies_block(
                 size_t close = find_matching_delim(t, cfg.size(), '(', ')');
                 if (close != std::string::npos) {
                     std::string arg = pl_interpolate_vars(t.substr(cfg.size() + 1, close - cfg.size() - 1), str_vars);
-                    resolve_dependency_expr(cfg, arg, catalogs, mod.project_deps, mod.test_project_deps, mod.maven_deps);
+                    resolve_dependency_expr(cfg, arg, catalogs, mod.project_deps, mod.api_project_deps, mod.test_project_deps, mod.maven_deps);
                 }
                 matched = true;
                 break;
             } else if (after == ' ' || after == '\t') {
                 std::string arg = pl_interpolate_vars(pl_trim(t.substr(cfg.size() + 1)), str_vars);
-                resolve_dependency_expr(cfg, arg, catalogs, mod.project_deps, mod.test_project_deps, mod.maven_deps);
+                resolve_dependency_expr(cfg, arg, catalogs, mod.project_deps, mod.api_project_deps, mod.test_project_deps, mod.maven_deps);
                 matched = true;
                 break;
             }
@@ -895,7 +911,7 @@ inline void parse_dependencies_block(
                         std::string inner = t.substr(lp + 1, rp - lp - 1);
                         size_t comma = inner.find(',');
                         std::string first_arg = pl_interpolate_vars(pl_trim(comma == std::string::npos ? inner : inner.substr(0, comma)), str_vars);
-                        resolve_dependency_expr(mapped_cfg, first_arg, catalogs, mod.project_deps, mod.test_project_deps, mod.maven_deps);
+                        resolve_dependency_expr(mapped_cfg, first_arg, catalogs, mod.project_deps, mod.api_project_deps, mod.test_project_deps, mod.maven_deps);
                     }
                 }
             }
@@ -929,7 +945,7 @@ inline void parse_kotlin_source_block(
     };
 
     // 1. setSrcDirs(listOf(...))
-    for (const auto& arg : extract_call_args(body, "setSrcDirs")) {
+    for (const auto& arg : extract_call_args(body, "setSrcDirs", true)) {
         auto largs = extract_call_args(arg, "listOf");
         std::string items_str = largs.empty() ? arg : largs[0];
         // Split top-level commas respecting parens & quotes
@@ -1137,11 +1153,58 @@ inline void parse_build_script_into_module(
             if (mod.min_sdk.empty()) mod.min_sdk = find_string_assign(dc, "minSdk");
             if (mod.version_code.empty()) mod.version_code = find_string_assign(dc, "versionCode");
             if (mod.version_name.empty()) mod.version_name = find_string_assign(dc, "versionName");
+            // Handle Kotlin Elvis fallback: `versionCode = releaseVersionCode ?: 3`, `versionName = releaseVersionName ?: "1.1.0"`
+            if (mod.version_code.empty()) {
+                size_t vp = dc.find("versionCode");
+                if (vp != std::string::npos) {
+                    size_t nl = dc.find('\n', vp);
+                    std::string ln = dc.substr(vp, nl == std::string::npos ? std::string::npos : nl - vp);
+                    size_t elv = ln.find("?:");
+                    if (elv != std::string::npos) {
+                        std::string rhs = pl_trim(ln.substr(elv + 2));
+                        if (!rhs.empty() && std::isdigit(static_cast<unsigned char>(rhs[0]))) mod.version_code = rhs;
+                    }
+                }
+            }
+            if (mod.version_name.empty()) {
+                size_t vp = dc.find("versionName");
+                if (vp != std::string::npos) {
+                    size_t nl = dc.find('\n', vp);
+                    std::string ln = dc.substr(vp, nl == std::string::npos ? std::string::npos : nl - vp);
+                    auto qs = extract_quoted_strings(ln);
+                    if (!qs.empty()) mod.version_name = qs.back();
+                }
+            }
             for (const auto& bcf : extract_call_args(dc, "buildConfigField")) {
                 auto qs = extract_quoted_strings(bcf);
                 if (qs.size() >= 3) {
                     mod.build_config_fields.push_back(qs[0] + "|" + qs[1] + "|" + qs[2]);
+                } else if (qs.size() == 2) {
+                    // 3rd arg is a Kotlin expression (e.g. enableUpdater.toString())
+                    std::string def_val = (qs[0] == "boolean") ? "false" : (qs[0] == "int" || qs[0] == "long") ? "0" : "\"\"";
+                    mod.build_config_fields.push_back(qs[0] + "|" + qs[1] + "|" + def_val);
                 }
+            }
+        }
+        for (const auto& bt : extract_blocks(ablk, "buildTypes")) {
+            for (const auto& dbg : extract_blocks(bt, "debug")) {
+                for (const auto& bcf : extract_call_args(dbg, "buildConfigField")) {
+                    auto qs = extract_quoted_strings(bcf);
+                    if (qs.size() >= 3) {
+                        mod.build_config_fields.push_back(qs[0] + "|" + qs[1] + "|" + qs[2]);
+                    } else if (qs.size() == 2) {
+                        std::string def_val = (qs[0] == "boolean") ? "false" : (qs[0] == "int" || qs[0] == "long") ? "0" : "\"\"";
+                        mod.build_config_fields.push_back(qs[0] + "|" + qs[1] + "|" + def_val);
+                    }
+                }
+            }
+        }
+        for (const auto& bf : extract_blocks(ablk, "buildFeatures")) {
+            if (bf.find("buildConfig") != std::string::npos && bf.find("true") != std::string::npos) {
+                mod.build_config_enabled = true;
+            }
+            if (bf.find("viewBinding") != std::string::npos && bf.find("true") != std::string::npos) {
+                mod.view_binding_enabled = true;
             }
         }
         for (const auto& enb : extract_blocks(ablk, "externalNativeBuild")) {
@@ -1175,12 +1238,12 @@ inline void parse_build_script_into_module(
                 if (e > jt + 4) mod.jvm_target = blk.substr(jt + 4, e - (jt + 4));
             }
         }
-        for (const auto& add_arg : extract_call_args(blk, "add")) {
+        for (const auto& add_arg : extract_call_args(blk, "add", true)) {
             for (const auto& q : extract_quoted_strings(add_arg)) {
                 if (!q.empty() && q[0] == '-') mod.free_compiler_args.push_back(q);
             }
         }
-        for (const auto& add_arg : extract_call_args(blk, "addAll")) {
+        for (const auto& add_arg : extract_call_args(blk, "addAll", true)) {
             for (const auto& q : extract_quoted_strings(add_arg)) {
                 if (!q.empty() && q[0] == '-') mod.free_compiler_args.push_back(q);
             }
@@ -1428,8 +1491,9 @@ inline LoadedProject load_gradle_project(
         if (!proj.kotlin_version.empty()) break;
     }
 
-    // 4. Load each buildSrc convention plugin (.gradle.kts) for inheritance
+    // 4. Load each buildSrc convention plugin (.gradle.kts) and helper functions (.kt) for inheritance
     std::map<std::string, std::string> convention_scripts;
+    std::map<std::string, std::string> convention_helpers;
     fs::path build_src_kt = proj.root_dir / "buildSrc" / "src" / "main" / "kotlin";
     if (fs::is_directory(build_src_kt)) {
         for (const auto& e : fs::recursive_directory_iterator(build_src_kt)) {
@@ -1440,6 +1504,33 @@ inline LoadedProject load_gradle_project(
                     std::string id = fn.substr(0, fn.size() - suf.size());
                     convention_scripts[id] = pl_read_file(e.path());
                     proj.input_files.push_back(e.path());
+                } else if (fn.size() > 3 && fn.compare(fn.size() - 3, 3, ".kt") == 0) {
+                    std::string src = pl_strip_comments(pl_read_file(e.path()));
+                    proj.input_files.push_back(e.path());
+                    // Extract `fun [Receiver.]name(...) { ... }` bodies
+                    size_t fp = 0;
+                    while ((fp = src.find("fun ", fp)) != std::string::npos) {
+                        bool lok = (fp == 0) || (!std::isalnum(static_cast<unsigned char>(src[fp - 1])) && src[fp - 1] != '_');
+                        if (!lok) { fp += 4; continue; }
+                        size_t lp = src.find('(', fp + 4);
+                        if (lp == std::string::npos) break;
+                        size_t rp = find_matching_delim(src, lp, '(', ')');
+                        if (rp == std::string::npos) break;
+                        std::string sig = pl_trim(src.substr(fp + 4, lp - (fp + 4)));
+                        size_t dot = sig.rfind('.');
+                        std::string fname = (dot != std::string::npos) ? pl_trim(sig.substr(dot + 1)) : sig;
+                        size_t lb = rp + 1;
+                        while (lb < src.size() && std::isspace(static_cast<unsigned char>(src[lb]))) ++lb;
+                        if (lb < src.size() && src[lb] == '{') {
+                            size_t rb = find_matching_delim(src, lb, '{', '}');
+                            if (rb != std::string::npos && !fname.empty()) {
+                                convention_helpers[fname] = src.substr(lb + 1, rb - lb - 1);
+                                fp = rb + 1;
+                                continue;
+                            }
+                        }
+                        fp = rp + 1;
+                    }
                 }
             }
         }
@@ -1466,12 +1557,17 @@ inline LoadedProject load_gradle_project(
         if (fs::is_regular_file(bf)) {
             proj.input_files.push_back(bf);
             parse_build_script_into_module(pl_read_file(bf), proj.root_dir, proj.catalogs, mod);
-            // Apply any referenced buildSrc convention plugins (so compileSdk/minSdk/jvmTarget/common deps propagate)
+            // Apply any referenced buildSrc convention plugins (so compileSdk/minSdk/jvmTarget/common deps/compiler args propagate)
             std::vector<std::string> applied_plugins = mod.plugins;
             for (const auto& pid : applied_plugins) {
                 auto cit = convention_scripts.find(pid);
                 if (cit != convention_scripts.end()) {
                     parse_build_script_into_module(cit->second, proj.root_dir, proj.catalogs, mod);
+                    for (const auto& [hname, hbody] : convention_helpers) {
+                        if (cit->second.find(hname + "(") != std::string::npos) {
+                            parse_build_script_into_module(hbody, proj.root_dir, proj.catalogs, mod);
+                        }
+                    }
                 }
             }
         }

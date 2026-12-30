@@ -26,13 +26,19 @@ public final class MavenResolver {
         public final String artifact;
         public final String version;
         public final boolean isPlatform;
+        public final boolean fromKmpRedirect;
         public final Set<String> exclusions;
 
         public Coord(String group, String artifact, String version, boolean isPlatform, Set<String> exclusions) {
+            this(group, artifact, version, isPlatform, false, exclusions);
+        }
+
+        public Coord(String group, String artifact, String version, boolean isPlatform, boolean fromKmpRedirect, Set<String> exclusions) {
             this.group = group;
             this.artifact = artifact;
             this.version = version == null ? "" : version;
             this.isPlatform = isPlatform;
+            this.fromKmpRedirect = fromKmpRedirect;
             this.exclusions = exclusions == null ? Collections.emptySet() : exclusions;
         }
 
@@ -244,13 +250,13 @@ public final class MavenResolver {
                         String rga = rg + ":" + ra;
                         if (shouldReplaceVersion(selectedVer.get(rga), rv)) {
                             selectedVer.put(rga, rv);
-                            queue.add(new Coord(rg, ra, rv, false, cur.exclusions));
+                            queue.add(new Coord(rg, ra, rv, false, true, cur.exclusions));
                         }
                         resolvedModuleFlag.put(cur.ga(), false); // umbrella has no jar itself
                         continue;
                     }
                 }
-                resolvedModuleFlag.put(cur.ga(), true);
+                resolvedModuleFlag.put(cur.ga(), !mv.fileName.isEmpty());
                 for (Coord dep : mv.deps) {
                     if (cur.exclusions.contains(dep.ga()) || cur.exclusions.contains(dep.group + ":*")) continue;
                     if (dep.isPlatform) {
@@ -279,13 +285,18 @@ public final class MavenResolver {
             for (var me : pom.managedDeps.entrySet()) {
                 managedVer.putIfAbsent(me.getKey(), me.getValue());
             }
+            for (PomDep imp : pom.bomImports) {
+                if (!imp.version.isEmpty() && !imp.version.startsWith("${")) {
+                    collectBomManagedVersions(imp.group, imp.artifact, imp.version, managedVer, visitedBoms);
+                }
+            }
             resolvedModuleFlag.put(cur.ga(), !pom.packaging.equals("pom"));
             for (PomDep dep : pom.deps) {
                 if (dep.optional) continue;
                 String sc = dep.scope.isEmpty() ? "compile" : dep.scope;
                 if (sc.equals("test") || sc.equals("system")) continue;
                 if (sc.equals("provided") && !isTest) continue;
-                if (sc.equals("runtime") && !isRuntime && !isTest) continue;
+                if (sc.equals("runtime") && !isRuntime && !isTest && !pom.hasGradleMetadata && !cur.fromKmpRedirect) continue;
                 if (cur.exclusions.contains(dep.ga()) || cur.exclusions.contains(dep.group + ":*")) continue;
 
                 String dv = dep.version;
@@ -298,6 +309,40 @@ public final class MavenResolver {
                 if (shouldReplaceVersion(selectedVer.get(dep.ga()), dv)) {
                     selectedVer.put(dep.ga(), dv);
                     queue.add(new Coord(dep.group, dep.artifact, dv, false, mergedExc));
+                }
+            }
+        }
+
+        // AGP consistency: Android compileClasspath aligns versions with runtimeClasspath
+        // (mirrors AGP's `compileClasspath.shouldResolveConsistentlyWith(runtimeClasspath)`).
+        if (isAndroid && !isRuntime && !isTest) {
+            Map<String, String> rtVers = resolveRuntimeVersions(roots, isAndroid);
+            boolean anyUpgraded = false;
+            for (var e : new ArrayList<>(selectedVer.entrySet())) {
+                String rv = rtVers.get(e.getKey());
+                if (rv != null && shouldReplaceVersion(e.getValue(), rv)) {
+                    selectedVer.put(e.getKey(), rv);
+                    anyUpgraded = true;
+                }
+            }
+            if (anyUpgraded) {
+                for (var e : new ArrayList<>(selectedVer.entrySet())) {
+                    String ga = e.getKey();
+                    int colon = ga.indexOf(':');
+                    if (colon <= 0) continue;
+                    String g = ga.substring(0, colon), a = ga.substring(colon + 1), v = e.getValue();
+                    ModuleVariant mv = tryParseModuleVariant(g, a, v, isAndroid, false, res);
+                    if (mv != null && mv.redirectModule != null && !mv.redirectModule.isEmpty()) {
+                        String[] parts = mv.redirectModule.split(":");
+                        if (parts.length >= 2) {
+                            String rga = parts[0] + ":" + parts[1];
+                            String rv = (parts.length >= 3 && !parts[2].isEmpty()) ? parts[2] : v;
+                            if (shouldReplaceVersion(selectedVer.get(rga), rv)) {
+                                selectedVer.put(rga, rv);
+                                resolvedModuleFlag.put(rga, true);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -348,6 +393,83 @@ public final class MavenResolver {
         return res;
     }
 
+    private Map<String, String> resolveRuntimeVersions(List<Coord> roots, boolean isAndroid) {
+        Map<String, String> managedVer = new HashMap<>();
+        Set<String> visitedBoms = new HashSet<>();
+        for (Coord b : roots) {
+            if (b.isPlatform && !b.version.isEmpty()) collectBomManagedVersions(b.group, b.artifact, b.version, managedVer, visitedBoms);
+        }
+        Map<String, String> selectedVer = new LinkedHashMap<>();
+        ArrayDeque<Coord> queue = new ArrayDeque<>();
+        for (Coord r : roots) {
+            if (r.isPlatform) continue;
+            String v = r.version.isEmpty() ? managedVer.getOrDefault(r.ga(), "") : r.version;
+            if (v.isEmpty()) continue;
+            if (shouldReplaceVersion(selectedVer.get(r.ga()), v)) {
+                selectedVer.put(r.ga(), v);
+                queue.add(new Coord(r.group, r.artifact, v, false, r.exclusions));
+            }
+        }
+        ResolveResult dummy = new ResolveResult();
+        Set<String> expanded = new HashSet<>();
+        while (!queue.isEmpty() && expanded.size() < 2500) {
+            Coord cur = queue.removeFirst();
+            String activeVer = selectedVer.getOrDefault(cur.ga(), cur.version);
+            if (!expanded.add(cur.ga() + ":" + activeVer)) continue;
+            ModuleVariant mv = tryParseModuleVariant(cur.group, cur.artifact, activeVer, isAndroid, true, dummy);
+            if (mv != null) {
+                if (mv.redirectModule != null && !mv.redirectModule.isEmpty()) {
+                    String[] parts = mv.redirectModule.split(":");
+                    if (parts.length >= 2) {
+                        String rga = parts[0] + ":" + parts[1];
+                        String rv = (parts.length >= 3 && !parts[2].isEmpty()) ? parts[2] : activeVer;
+                        if (shouldReplaceVersion(selectedVer.get(rga), rv)) {
+                            selectedVer.put(rga, rv);
+                            queue.add(new Coord(parts[0], parts[1], rv, false, true, cur.exclusions));
+                        }
+                        continue;
+                    }
+                }
+                for (Coord dep : mv.deps) {
+                    if (cur.exclusions.contains(dep.ga()) || cur.exclusions.contains(dep.group + ":*")) continue;
+                    if (dep.isPlatform) {
+                        String bv = dep.version.isEmpty() ? managedVer.getOrDefault(dep.ga(), "") : dep.version;
+                        if (!bv.isEmpty()) collectBomManagedVersions(dep.group, dep.artifact, bv, managedVer, visitedBoms);
+                        continue;
+                    }
+                    String dv = dep.version.isEmpty() ? managedVer.getOrDefault(dep.ga(), "") : dep.version;
+                    if (dv.isEmpty()) continue;
+                    if (shouldReplaceVersion(selectedVer.get(dep.ga()), dv)) {
+                        selectedVer.put(dep.ga(), dv);
+                        queue.add(new Coord(dep.group, dep.artifact, dv, false, cur.exclusions));
+                    }
+                }
+                continue;
+            }
+            PomModel pom = loadPom(cur.group, cur.artifact, activeVer);
+            if (pom == null) continue;
+            for (var me : pom.managedDeps.entrySet()) managedVer.putIfAbsent(me.getKey(), me.getValue());
+            for (PomDep imp : pom.bomImports) {
+                if (!imp.version.isEmpty() && !imp.version.startsWith("${")) {
+                    collectBomManagedVersions(imp.group, imp.artifact, imp.version, managedVer, visitedBoms);
+                }
+            }
+            for (PomDep dep : pom.deps) {
+                if (dep.optional || dep.type.equals("pom")) continue;
+                String sc = dep.scope.isEmpty() ? "compile" : dep.scope;
+                if (sc.equals("test") || sc.equals("system") || sc.equals("provided")) continue;
+                if (cur.exclusions.contains(dep.ga()) || cur.exclusions.contains(dep.group + ":*")) continue;
+                String dv = dep.version.isEmpty() ? managedVer.getOrDefault(dep.ga(), "") : dep.version;
+                if (dv.isEmpty() || dv.startsWith("${")) continue;
+                if (shouldReplaceVersion(selectedVer.get(dep.ga()), dv)) {
+                    selectedVer.put(dep.ga(), dv);
+                    queue.add(new Coord(dep.group, dep.artifact, dv, false, cur.exclusions));
+                }
+            }
+        }
+        return selectedVer;
+    }
+
     private void collectBomManagedVersions(String group, String artifact, String version, Map<String, String> managed, Set<String> visited) {
         String key = group + ":" + artifact + ":" + version;
         if (!visited.add(key)) return;
@@ -374,6 +496,7 @@ public final class MavenResolver {
 
     private static final class PomModel {
         String group = "", artifact = "", version = "", packaging = "jar";
+        boolean hasGradleMetadata = false;
         Map<String, String> props = new HashMap<>();
         Map<String, String> managedDeps = new HashMap<>();
         List<PomDep> bomImports = new ArrayList<>();
@@ -387,14 +510,16 @@ public final class MavenResolver {
         if (pomPath == null) return null;
 
         try {
+            String rawPom = Files.readString(pomPath, StandardCharsets.UTF_8);
             DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
             dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", false);
             dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
             dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-            Document doc = dbf.newDocumentBuilder().parse(pomPath.toFile());
+            Document doc = dbf.newDocumentBuilder().parse(new ByteArrayInputStream(rawPom.getBytes(StandardCharsets.UTF_8)));
             Element root = doc.getDocumentElement();
 
             PomModel m = new PomModel();
+            m.hasGradleMetadata = rawPom.contains("published-with-gradle-metadata");
             m.group = childText(root, "groupId");
             m.artifact = childText(root, "artifactId");
             m.version = childText(root, "version");
@@ -413,6 +538,7 @@ public final class MavenResolver {
                 if (parent != null) {
                     m.props.putAll(parent.props);
                     m.managedDeps.putAll(parent.managedDeps);
+                    m.bomImports.addAll(parent.bomImports);
                 }
             }
             if (m.group.isEmpty()) m.group = group;
@@ -605,7 +731,7 @@ public final class MavenResolver {
                 if (category.equals("library")) score += 5;
                 if (nl.contains("compile")) score += 3;
 
-                if (score > bestScore && (vObj.contains("\"files\"") || vObj.contains("\"available-at\""))) {
+                if (score > bestScore && (vObj.contains("\"files\"") || vObj.contains("\"available-at\"") || vObj.contains("\"dependencies\""))) {
                     bestScore = score;
                     bestVar = vObj;
                 }
