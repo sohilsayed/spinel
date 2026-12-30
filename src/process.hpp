@@ -118,8 +118,12 @@ inline int run_process(
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    DWORD flags = background ? (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) : 0;
+    DWORD flags = background ? (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) : 0;
     BOOL inherit = background ? FALSE : TRUE;
+    if (background) {
+        si.dwFlags |= STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+    }
     const char* cwd_ptr = working_dir.empty() ? nullptr : working_dir.c_str();
 
     if (!CreateProcessA(nullptr, buf.data(), nullptr, nullptr, inherit, flags, nullptr, cwd_ptr, &si, &pi)) {

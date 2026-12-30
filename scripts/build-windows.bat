@@ -10,3 +10,11 @@ if %ERRORLEVEL% EQU 0 (
 )
 echo Built spinel.exe and test_core.exe
 test_core.exe || exit /b 1
+if exist tests\MavenResolverTest.java (
+    where javac >nul 2>nul
+    if %ERRORLEVEL% EQU 0 (
+        mkdir "%TEMP%\spinel-java-tests" 2>nul
+        javac -d "%TEMP%\spinel-java-tests" worker\MavenResolver.java tests\MavenResolverTest.java || exit /b 1
+        java -cp "%TEMP%\spinel-java-tests" MavenResolverTest || exit /b 1
+    )
+)

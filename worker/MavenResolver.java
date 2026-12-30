@@ -66,10 +66,15 @@ public final class MavenResolver {
     private final Map<String, Path> fileCache = new ConcurrentHashMap<>();
     private final Set<String> missingCache = ConcurrentHashMap.newKeySet();
     private final Map<String, PomModel> pomCache = new ConcurrentHashMap<>();
+    private final Map<String, Optional<Map<String, Object>>> moduleJsonCache = new ConcurrentHashMap<>();
     private final Map<String, Path> gradleFileIndex = new ConcurrentHashMap<>();
     private final Set<String> indexedVersions = ConcurrentHashMap.newKeySet();
 
     public MavenResolver(Path spinelHome, List<String> repoUrls, boolean offline) {
+        this(spinelHome, repoUrls, offline, false);
+    }
+
+    public MavenResolver(Path spinelHome, List<String> repoUrls, boolean offline, boolean isolatedCacheOnly) {
         this.repoUrls = new ArrayList<>();
         for (String u : repoUrls) {
             if (u != null && (u.startsWith("http://") || u.startsWith("https://"))) {
@@ -82,20 +87,22 @@ public final class MavenResolver {
         }
         this.offline = offline;
 
-        String guh = System.getenv("GRADLE_USER_HOME");
-        if (guh != null && !guh.isEmpty()) {
-            Path p = Paths.get(guh, "caches", "modules-2", "files-2.1");
-            if (Files.isDirectory(p)) gradleFiles21Dirs.add(p);
+        Path foundM2 = null;
+        if (!isolatedCacheOnly) {
+            String guh = System.getenv("GRADLE_USER_HOME");
+            if (guh != null && !guh.isEmpty()) {
+                Path p = Paths.get(guh, "caches", "modules-2", "files-2.1");
+                if (Files.isDirectory(p)) gradleFiles21Dirs.add(p);
+            }
+            String home = System.getProperty("user.home", "");
+            if (!home.isEmpty()) {
+                Path gp = Paths.get(home, ".gradle", "caches", "modules-2", "files-2.1");
+                if (Files.isDirectory(gp) && !gradleFiles21Dirs.contains(gp)) gradleFiles21Dirs.add(gp);
+                Path m2 = Paths.get(home, ".m2", "repository");
+                if (Files.isDirectory(m2)) foundM2 = m2;
+            }
         }
-        String home = System.getProperty("user.home", "");
-        if (!home.isEmpty()) {
-            Path gp = Paths.get(home, ".gradle", "caches", "modules-2", "files-2.1");
-            if (Files.isDirectory(gp) && !gradleFiles21Dirs.contains(gp)) gradleFiles21Dirs.add(gp);
-            Path m2 = Paths.get(home, ".m2", "repository");
-            this.m2Dir = Files.isDirectory(m2) ? m2 : null;
-        } else {
-            this.m2Dir = null;
-        }
+        this.m2Dir = foundM2;
 
         this.spinelModulesDir = spinelHome.resolve("caches").resolve("modules-2");
         this.http = HttpClient.newBuilder()
@@ -196,82 +203,110 @@ public final class MavenResolver {
         return false;
     }
 
-    public ResolveResult resolve(List<Coord> roots, String targetPlatform, String scope) {
-        ResolveResult res = new ResolveResult();
-        boolean isRuntime = scope.equals("runtime");
-        boolean isTest = scope.equals("test");
-        boolean isAndroid = targetPlatform.equals("android");
+    private static final class GraphState {
+        final Map<String, String> selectedVer = new LinkedHashMap<>();
+        final Map<String, String> managedVer = new HashMap<>();       // BOMs & dependencyManagement
+        final Map<String, String> constraints = new HashMap<>();      // GMM dependencyConstraints (apply if selected)
+        final Map<String, Boolean> resolvedModuleFlag = new HashMap<>();
+        final Map<String, String> variantFileName = new HashMap<>();  // ga -> resolved .module file name
+        final Map<String, Set<String>> activeExclusions = new HashMap<>();
+        final Set<String> visitedBoms = new HashSet<>();
+        final Set<String> expanded = new HashSet<>();
+        final ArrayDeque<Coord> queue = new ArrayDeque<>();
+    }
 
-        // Selected highest version per group:artifact
-        Map<String, String> selectedVer = new LinkedHashMap<>();
-        Map<String, String> managedVer = new HashMap<>(); // from BOMs / dependencyManagement
-        Map<String, Set<String>> excludedMap = new HashMap<>();
-        Map<String, Boolean> resolvedModuleFlag = new HashMap<>();
+    private static boolean isExcluded(Set<String> exclusions, String group, String artifact) {
+        if (exclusions == null || exclusions.isEmpty()) return false;
+        return exclusions.contains(group + ":" + artifact)
+                || exclusions.contains(group + ":*")
+                || exclusions.contains("*:" + artifact)
+                || exclusions.contains("*:*");
+    }
 
-        // Seed BOM platforms first
-        ArrayDeque<Coord> queue = new ArrayDeque<>();
-        Set<String> visitedBoms = new HashSet<>();
-        for (Coord r : roots) {
-            if (r.isPlatform && !r.version.isEmpty()) {
-                collectBomManagedVersions(r.group, r.artifact, r.version, managedVer, visitedBoms);
+    private void recordConstraint(GraphState st, String ga, String ver) {
+        if (ga.isEmpty() || ver == null || ver.isEmpty() || ver.startsWith("${")) return;
+        String prevC = st.constraints.get(ga);
+        if (shouldReplaceVersion(prevC, ver)) {
+            st.constraints.put(ga, ver);
+        }
+        String prevM = st.managedVer.get(ga);
+        if (prevM == null || shouldReplaceVersion(prevM, ver)) {
+            st.managedVer.put(ga, ver);
+        }
+        // Per Gradle semantics: a constraint upgrades an already-selected node immediately and re-expands it.
+        String curSel = st.selectedVer.get(ga);
+        if (curSel != null && shouldReplaceVersion(curSel, ver)) {
+            st.selectedVer.put(ga, ver);
+            int col = ga.indexOf(':');
+            if (col > 0) {
+                st.queue.add(new Coord(ga.substring(0, col), ga.substring(col + 1), ver, false,
+                        st.activeExclusions.getOrDefault(ga, Collections.emptySet())));
             }
         }
-        for (Coord r : roots) {
-            if (r.isPlatform) continue;
-            String v = r.version.isEmpty() ? managedVer.getOrDefault(r.ga(), "") : r.version;
-            if (v.isEmpty()) {
-                res.warnings.add("No version resolved for " + r.ga());
-                continue;
-            }
-            if (shouldReplaceVersion(selectedVer.get(r.ga()), v)) {
-                selectedVer.put(r.ga(), v);
-                queue.add(new Coord(r.group, r.artifact, v, false, r.exclusions));
-            }
-        }
+    }
 
-        // BFS transitive graph resolution
-        int safetyLimit = 2500;
-        Set<String> expanded = new HashSet<>();
-        while (!queue.isEmpty() && expanded.size() < safetyLimit) {
-            Coord cur = queue.removeFirst();
-            String activeVer = selectedVer.getOrDefault(cur.ga(), cur.version);
+    private String applyConstraint(GraphState st, String ga, String candidateVer) {
+        String c = st.constraints.get(ga);
+        if (c != null && !c.isEmpty() && shouldReplaceVersion(candidateVer, c)) {
+            return c;
+        }
+        return candidateVer;
+    }
+
+    private void enqueueNode(GraphState st, String group, String artifact, String ver, boolean fromKmpRedirect, Set<String> exclusions) {
+        String ga = group + ":" + artifact;
+        String effVer = applyConstraint(st, ga, ver);
+        if (effVer == null || effVer.isEmpty()) return;
+        if (shouldReplaceVersion(st.selectedVer.get(ga), effVer)) {
+            st.selectedVer.put(ga, effVer);
+            st.activeExclusions.put(ga, exclusions == null ? Collections.emptySet() : exclusions);
+            st.queue.add(new Coord(group, artifact, effVer, false, fromKmpRedirect, exclusions));
+        }
+    }
+
+    private void runGraphBfs(GraphState st, boolean isAndroid, boolean isRuntime, boolean isTest, ResolveResult stats) {
+        final int safetyLimit = 3000;
+        while (!st.queue.isEmpty() && st.expanded.size() < safetyLimit) {
+            Coord cur = st.queue.removeFirst();
+            String activeVer = st.selectedVer.getOrDefault(cur.ga(), cur.version);
             String expKey = cur.ga() + ":" + activeVer;
-            if (!expanded.add(expKey)) continue;
+            if (!st.expanded.add(expKey)) continue;
 
-            // Try Gradle Module Metadata (.module) first for accurate KMP/Android variant selection
-            ModuleVariant mv = tryParseModuleVariant(cur.group, cur.artifact, activeVer, isAndroid, isRuntime || isTest, res);
+            // Try Gradle Module Metadata (.module) first via spec-compliant Attribute Matching
+            ModuleVariant mv = tryParseModuleVariant(cur.group, cur.artifact, activeVer, isAndroid, isRuntime || isTest, stats);
             if (mv != null) {
+                // Always apply variant dependencyConstraints first (even on redirects or dependency-only variants)
+                for (var ce : mv.constraints.entrySet()) {
+                    recordConstraint(st, ce.getKey(), ce.getValue());
+                }
                 if (mv.redirectModule != null && !mv.redirectModule.isEmpty()) {
-                    // KMP umbrella redirects to platform-specific artifact (e.g. kotlinx-coroutines-core -> -jvm)
                     String[] parts = mv.redirectModule.split(":");
                     if (parts.length >= 2) {
                         String rg = parts[0], ra = parts[1];
                         String rv = (parts.length >= 3 && !parts[2].isEmpty()) ? parts[2] : activeVer;
-                        String rga = rg + ":" + ra;
-                        if (shouldReplaceVersion(selectedVer.get(rga), rv)) {
-                            selectedVer.put(rga, rv);
-                            queue.add(new Coord(rg, ra, rv, false, true, cur.exclusions));
-                        }
-                        resolvedModuleFlag.put(cur.ga(), false); // umbrella has no jar itself
+                        enqueueNode(st, rg, ra, rv, true, cur.exclusions);
+                        st.resolvedModuleFlag.put(cur.ga(), false); // umbrella has no jar itself
+                        st.variantFileName.remove(cur.ga());
                         continue;
                     }
                 }
-                resolvedModuleFlag.put(cur.ga(), !mv.fileName.isEmpty());
+                boolean hasFile = !mv.fileName.isEmpty();
+                st.resolvedModuleFlag.put(cur.ga(), hasFile);
+                if (hasFile) st.variantFileName.put(cur.ga(), mv.fileName);
+                else st.variantFileName.remove(cur.ga());
+
                 for (Coord dep : mv.deps) {
-                    if (cur.exclusions.contains(dep.ga()) || cur.exclusions.contains(dep.group + ":*")) continue;
+                    if (isExcluded(cur.exclusions, dep.group, dep.artifact)) continue;
                     if (dep.isPlatform) {
-                        String bv = dep.version.isEmpty() ? managedVer.getOrDefault(dep.ga(), "") : dep.version;
-                        if (!bv.isEmpty()) collectBomManagedVersions(dep.group, dep.artifact, bv, managedVer, visitedBoms);
+                        String bv = dep.version.isEmpty() ? st.managedVer.getOrDefault(dep.ga(), "") : dep.version;
+                        if (!bv.isEmpty()) collectBomManagedVersions(dep.group, dep.artifact, bv, st, isAndroid, isRuntime || isTest);
                         continue;
                     }
-                    String dv = dep.version.isEmpty() ? managedVer.getOrDefault(dep.ga(), "") : dep.version;
+                    String dv = dep.version.isEmpty() ? st.managedVer.getOrDefault(dep.ga(), "") : dep.version;
                     if (dv.isEmpty()) continue;
                     Set<String> mergedExc = new HashSet<>(cur.exclusions);
                     mergedExc.addAll(dep.exclusions);
-                    if (shouldReplaceVersion(selectedVer.get(dep.ga()), dv)) {
-                        selectedVer.put(dep.ga(), dv);
-                        queue.add(new Coord(dep.group, dep.artifact, dv, false, mergedExc));
-                    }
+                    enqueueNode(st, dep.group, dep.artifact, dv, false, mergedExc);
                 }
                 continue;
             }
@@ -279,78 +314,99 @@ public final class MavenResolver {
             // Fallback to Maven POM
             PomModel pom = loadPom(cur.group, cur.artifact, activeVer);
             if (pom == null) {
-                resolvedModuleFlag.put(cur.ga(), true);
+                st.resolvedModuleFlag.put(cur.ga(), true);
                 continue;
             }
             for (var me : pom.managedDeps.entrySet()) {
-                managedVer.putIfAbsent(me.getKey(), me.getValue());
+                st.managedVer.putIfAbsent(me.getKey(), me.getValue());
             }
             for (PomDep imp : pom.bomImports) {
                 if (!imp.version.isEmpty() && !imp.version.startsWith("${")) {
-                    collectBomManagedVersions(imp.group, imp.artifact, imp.version, managedVer, visitedBoms);
+                    collectBomManagedVersions(imp.group, imp.artifact, imp.version, st, isAndroid, isRuntime || isTest);
                 }
             }
-            resolvedModuleFlag.put(cur.ga(), !pom.packaging.equals("pom"));
+            st.resolvedModuleFlag.put(cur.ga(), !pom.packaging.equals("pom"));
             for (PomDep dep : pom.deps) {
                 if (dep.optional) continue;
                 String sc = dep.scope.isEmpty() ? "compile" : dep.scope;
                 if (sc.equals("test") || sc.equals("system")) continue;
                 if (sc.equals("provided") && !isTest) continue;
                 if (sc.equals("runtime") && !isRuntime && !isTest && !pom.hasGradleMetadata && !cur.fromKmpRedirect) continue;
-                if (cur.exclusions.contains(dep.ga()) || cur.exclusions.contains(dep.group + ":*")) continue;
+                if (isExcluded(cur.exclusions, dep.group, dep.artifact)) continue;
 
                 String dv = dep.version;
-                if (dv.isEmpty()) dv = managedVer.getOrDefault(dep.ga(), "");
+                if (dv.isEmpty()) dv = st.managedVer.getOrDefault(dep.ga(), "");
                 if (dv.isEmpty() || dv.startsWith("${")) continue;
                 if (dep.type.equals("pom")) continue;
 
                 Set<String> mergedExc = new HashSet<>(cur.exclusions);
                 mergedExc.addAll(dep.exclusions);
-                if (shouldReplaceVersion(selectedVer.get(dep.ga()), dv)) {
-                    selectedVer.put(dep.ga(), dv);
-                    queue.add(new Coord(dep.group, dep.artifact, dv, false, mergedExc));
-                }
+                enqueueNode(st, dep.group, dep.artifact, dv, false, mergedExc);
             }
         }
+    }
+
+    private GraphState seedGraph(List<Coord> roots, boolean isAndroid, boolean isRuntime, boolean isTest, ResolveResult res) {
+        GraphState st = new GraphState();
+        for (Coord r : roots) {
+            if (r.isPlatform && !r.version.isEmpty()) {
+                collectBomManagedVersions(r.group, r.artifact, r.version, st, isAndroid, isRuntime || isTest);
+            }
+        }
+        for (Coord r : roots) {
+            if (r.isPlatform) continue;
+            String v = r.version.isEmpty() ? st.managedVer.getOrDefault(r.ga(), "") : r.version;
+            if (v.isEmpty()) {
+                if (res != null) res.warnings.add("No version resolved for " + r.ga());
+                continue;
+            }
+            enqueueNode(st, r.group, r.artifact, v, false, r.exclusions);
+        }
+        return st;
+    }
+
+    public ResolveResult resolve(List<Coord> roots, String targetPlatform, String scope) {
+        ResolveResult res = new ResolveResult();
+        boolean isRuntime = scope.equals("runtime");
+        boolean isTest = scope.equals("test");
+        boolean isAndroid = targetPlatform.equals("android");
+
+        GraphState st = seedGraph(roots, isAndroid, isRuntime, isTest, res);
+        runGraphBfs(st, isAndroid, isRuntime, isTest, res);
 
         // AGP consistency: Android compileClasspath aligns versions with runtimeClasspath
         // (mirrors AGP's `compileClasspath.shouldResolveConsistentlyWith(runtimeClasspath)`).
+        // Fixpoint loop: when runtime alignment bumps a version, re-enqueue it so newly
+        // introduced transitive dependencies of the upgraded version are also resolved.
         if (isAndroid && !isRuntime && !isTest) {
-            Map<String, String> rtVers = resolveRuntimeVersions(roots, isAndroid);
-            boolean anyUpgraded = false;
-            for (var e : new ArrayList<>(selectedVer.entrySet())) {
-                String rv = rtVers.get(e.getKey());
-                if (rv != null && shouldReplaceVersion(e.getValue(), rv)) {
-                    selectedVer.put(e.getKey(), rv);
-                    anyUpgraded = true;
-                }
-            }
-            if (anyUpgraded) {
-                for (var e : new ArrayList<>(selectedVer.entrySet())) {
+            ResolveResult dummy = new ResolveResult();
+            GraphState rtState = seedGraph(roots, true, true, false, null);
+            runGraphBfs(rtState, true, true, false, dummy);
+
+            for (int iter = 0; iter < 3; iter++) {
+                boolean anyUpgraded = false;
+                for (var e : new ArrayList<>(st.selectedVer.entrySet())) {
                     String ga = e.getKey();
-                    int colon = ga.indexOf(':');
-                    if (colon <= 0) continue;
-                    String g = ga.substring(0, colon), a = ga.substring(colon + 1), v = e.getValue();
-                    ModuleVariant mv = tryParseModuleVariant(g, a, v, isAndroid, false, res);
-                    if (mv != null && mv.redirectModule != null && !mv.redirectModule.isEmpty()) {
-                        String[] parts = mv.redirectModule.split(":");
-                        if (parts.length >= 2) {
-                            String rga = parts[0] + ":" + parts[1];
-                            String rv = (parts.length >= 3 && !parts[2].isEmpty()) ? parts[2] : v;
-                            if (shouldReplaceVersion(selectedVer.get(rga), rv)) {
-                                selectedVer.put(rga, rv);
-                                resolvedModuleFlag.put(rga, true);
-                            }
+                    String rv = rtState.selectedVer.get(ga);
+                    if (rv != null && shouldReplaceVersion(e.getValue(), rv)) {
+                        st.selectedVer.put(ga, rv);
+                        int col = ga.indexOf(':');
+                        if (col > 0) {
+                            st.queue.add(new Coord(ga.substring(0, col), ga.substring(col + 1), rv, false,
+                                    st.activeExclusions.getOrDefault(ga, Collections.emptySet())));
                         }
+                        anyUpgraded = true;
                     }
                 }
+                if (!anyUpgraded) break;
+                runGraphBfs(st, true, false, false, res);
             }
         }
 
         // Materialize artifact files (.jar / .aar) in parallel (up to 4 threads) for fast cold downloads
         List<Map.Entry<String, String>> toMaterialize = new ArrayList<>();
-        for (var e : selectedVer.entrySet()) {
-            if (!Boolean.TRUE.equals(resolvedModuleFlag.getOrDefault(e.getKey(), Boolean.TRUE))) continue;
+        for (var e : st.selectedVer.entrySet()) {
+            if (!Boolean.TRUE.equals(st.resolvedModuleFlag.getOrDefault(e.getKey(), Boolean.TRUE))) continue;
             if (e.getKey().indexOf(':') > 0) toMaterialize.add(e);
         }
         int threads = Math.min(4, Math.max(1, toMaterialize.size()));
@@ -359,14 +415,20 @@ public final class MavenResolver {
         for (var e : toMaterialize) {
             final String ga = e.getKey();
             final String ver = e.getValue();
+            final String cachedFile = st.variantFileName.get(ga);
             futures.add(dlPool.submit(() -> {
                 int col = ga.indexOf(':');
                 String g = ga.substring(0, col);
                 String a = ga.substring(col + 1);
                 Path art = null;
-                ModuleVariant mv = tryParseModuleVariant(g, a, ver, isAndroid, isRuntime || isTest, null);
-                if (mv != null && !mv.fileName.isEmpty()) {
-                    art = locateFile(g, a, ver, mv.fileName, res);
+                if (cachedFile != null && !cachedFile.isEmpty()) {
+                    art = locateFile(g, a, ver, cachedFile, res);
+                }
+                if (art == null) {
+                    ModuleVariant mv = tryParseModuleVariant(g, a, ver, isAndroid, isRuntime || isTest, null);
+                    if (mv != null && !mv.fileName.isEmpty()) {
+                        art = locateFile(g, a, ver, mv.fileName, res);
+                    }
                 }
                 if (art == null) {
                     PomModel pom = loadPom(g, a, ver);
@@ -393,94 +455,44 @@ public final class MavenResolver {
         return res;
     }
 
-    private Map<String, String> resolveRuntimeVersions(List<Coord> roots, boolean isAndroid) {
-        Map<String, String> managedVer = new HashMap<>();
-        Set<String> visitedBoms = new HashSet<>();
-        for (Coord b : roots) {
-            if (b.isPlatform && !b.version.isEmpty()) collectBomManagedVersions(b.group, b.artifact, b.version, managedVer, visitedBoms);
-        }
-        Map<String, String> selectedVer = new LinkedHashMap<>();
-        ArrayDeque<Coord> queue = new ArrayDeque<>();
-        for (Coord r : roots) {
-            if (r.isPlatform) continue;
-            String v = r.version.isEmpty() ? managedVer.getOrDefault(r.ga(), "") : r.version;
-            if (v.isEmpty()) continue;
-            if (shouldReplaceVersion(selectedVer.get(r.ga()), v)) {
-                selectedVer.put(r.ga(), v);
-                queue.add(new Coord(r.group, r.artifact, v, false, r.exclusions));
-            }
-        }
-        ResolveResult dummy = new ResolveResult();
-        Set<String> expanded = new HashSet<>();
-        while (!queue.isEmpty() && expanded.size() < 2500) {
-            Coord cur = queue.removeFirst();
-            String activeVer = selectedVer.getOrDefault(cur.ga(), cur.version);
-            if (!expanded.add(cur.ga() + ":" + activeVer)) continue;
-            ModuleVariant mv = tryParseModuleVariant(cur.group, cur.artifact, activeVer, isAndroid, true, dummy);
-            if (mv != null) {
-                if (mv.redirectModule != null && !mv.redirectModule.isEmpty()) {
-                    String[] parts = mv.redirectModule.split(":");
-                    if (parts.length >= 2) {
-                        String rga = parts[0] + ":" + parts[1];
-                        String rv = (parts.length >= 3 && !parts[2].isEmpty()) ? parts[2] : activeVer;
-                        if (shouldReplaceVersion(selectedVer.get(rga), rv)) {
-                            selectedVer.put(rga, rv);
-                            queue.add(new Coord(parts[0], parts[1], rv, false, true, cur.exclusions));
-                        }
-                        continue;
-                    }
-                }
-                for (Coord dep : mv.deps) {
-                    if (cur.exclusions.contains(dep.ga()) || cur.exclusions.contains(dep.group + ":*")) continue;
-                    if (dep.isPlatform) {
-                        String bv = dep.version.isEmpty() ? managedVer.getOrDefault(dep.ga(), "") : dep.version;
-                        if (!bv.isEmpty()) collectBomManagedVersions(dep.group, dep.artifact, bv, managedVer, visitedBoms);
-                        continue;
-                    }
-                    String dv = dep.version.isEmpty() ? managedVer.getOrDefault(dep.ga(), "") : dep.version;
-                    if (dv.isEmpty()) continue;
-                    if (shouldReplaceVersion(selectedVer.get(dep.ga()), dv)) {
-                        selectedVer.put(dep.ga(), dv);
-                        queue.add(new Coord(dep.group, dep.artifact, dv, false, cur.exclusions));
-                    }
-                }
-                continue;
-            }
-            PomModel pom = loadPom(cur.group, cur.artifact, activeVer);
-            if (pom == null) continue;
-            for (var me : pom.managedDeps.entrySet()) managedVer.putIfAbsent(me.getKey(), me.getValue());
-            for (PomDep imp : pom.bomImports) {
-                if (!imp.version.isEmpty() && !imp.version.startsWith("${")) {
-                    collectBomManagedVersions(imp.group, imp.artifact, imp.version, managedVer, visitedBoms);
-                }
-            }
-            for (PomDep dep : pom.deps) {
-                if (dep.optional || dep.type.equals("pom")) continue;
-                String sc = dep.scope.isEmpty() ? "compile" : dep.scope;
-                if (sc.equals("test") || sc.equals("system") || sc.equals("provided")) continue;
-                if (cur.exclusions.contains(dep.ga()) || cur.exclusions.contains(dep.group + ":*")) continue;
-                String dv = dep.version.isEmpty() ? managedVer.getOrDefault(dep.ga(), "") : dep.version;
-                if (dv.isEmpty() || dv.startsWith("${")) continue;
-                if (shouldReplaceVersion(selectedVer.get(dep.ga()), dv)) {
-                    selectedVer.put(dep.ga(), dv);
-                    queue.add(new Coord(dep.group, dep.artifact, dv, false, cur.exclusions));
-                }
-            }
-        }
-        return selectedVer;
-    }
-
-    private void collectBomManagedVersions(String group, String artifact, String version, Map<String, String> managed, Set<String> visited) {
+    private void collectBomManagedVersions(String group, String artifact, String version, GraphState st, boolean isAndroid, boolean isRuntime) {
         String key = group + ":" + artifact + ":" + version;
-        if (!visited.add(key)) return;
+        if (!st.visitedBoms.add(key)) return;
+        // 1. Check GMM (.module) platform variant dependencyConstraints (e.g. Compose BOM, Kotlin BOM)
+        Map<String, Object> modJson = loadModuleJson(group, artifact, version, null);
+        if (modJson != null) {
+            List<Object> variants = MiniJson.asList(modJson.get("variants"));
+            for (Object vo : variants) {
+                Map<String, Object> vmap = MiniJson.asMap(vo);
+                if (vmap == null) continue;
+                Map<String, String> attrs = MiniJson.asStringMap(vmap.get("attributes"));
+                String cat = attrs.getOrDefault("org.gradle.category", "");
+                if (!cat.equals("platform") && !cat.equals("enforced-platform")) continue;
+                String usage = attrs.getOrDefault("org.gradle.usage", "");
+                if (!usage.isEmpty() && !usage.equals(isRuntime ? "java-runtime" : "java-api")
+                        && !usage.equals(isRuntime ? "kotlin-runtime" : "kotlin-api")) {
+                    // Still accept api-elements when runtime-elements is missing, handled below if needed
+                    if (!(usage.equals("java-api") || usage.equals("java-runtime"))) continue;
+                }
+                for (var ce : parseGmmConstraints(vmap).entrySet()) {
+                    st.managedVer.putIfAbsent(ce.getKey(), ce.getValue());
+                }
+                for (Coord dep : parseGmmDeps(vmap)) {
+                    if (dep.isPlatform && !dep.version.isEmpty()) {
+                        collectBomManagedVersions(dep.group, dep.artifact, dep.version, st, isAndroid, isRuntime);
+                    }
+                }
+            }
+        }
+        // 2. Maven POM dependencyManagement + BOM imports
         PomModel pom = loadPom(group, artifact, version);
         if (pom == null) return;
         for (var e : pom.managedDeps.entrySet()) {
-            managed.putIfAbsent(e.getKey(), e.getValue());
+            st.managedVer.putIfAbsent(e.getKey(), e.getValue());
         }
         for (PomDep imp : pom.bomImports) {
             if (!imp.version.isEmpty() && !imp.version.startsWith("${")) {
-                collectBomManagedVersions(imp.group, imp.artifact, imp.version, managed, visited);
+                collectBomManagedVersions(imp.group, imp.artifact, imp.version, st, isAndroid, isRuntime);
             }
         }
     }
@@ -653,157 +665,312 @@ public final class MavenResolver {
         return v;
     }
 
-    // --- Minimal Gradle Module Metadata (.module) Variant Picker ---
+    // --- Spec-Compliant Gradle Module Metadata (GMM 1.1) Attribute Matcher ---
 
     private static final class ModuleVariant {
         String fileName = "";
         String redirectModule = "";
         List<Coord> deps = new ArrayList<>();
+        Map<String, String> constraints = new LinkedHashMap<>();
+    }
+
+    private static final Set<String> KNOWN_CONSUMER_ATTRS = Set.of(
+        "org.gradle.category",
+        "org.gradle.usage",
+        "org.gradle.status",
+        "org.gradle.libraryelements",
+        "org.gradle.dependency.bundling",
+        "org.gradle.jvm.version",
+        "org.gradle.jvm.environment",
+        "org.jetbrains.kotlin.platform.type",
+        "com.android.build.api.attributes.BuildTypeAttr",
+        "com.android.build.api.attributes.AgpVersionAttr",
+        "org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType"
+    );
+
+    private Map<String, Object> loadModuleJson(String group, String artifact, String version, ResolveResult stats) {
+        String key = group + ":" + artifact + ":" + version;
+        Optional<Map<String, Object>> cached = moduleJsonCache.get(key);
+        if (cached != null) return cached.orElse(null);
+        Path mp = locateFile(group, artifact, version, artifact + "-" + version + ".module", stats);
+        if (mp == null) {
+            moduleJsonCache.put(key, Optional.empty());
+            return null;
+        }
+        try {
+            String raw = Files.readString(mp, StandardCharsets.UTF_8);
+            Map<String, Object> parsed = MiniJson.asMap(MiniJson.parse(raw));
+            moduleJsonCache.put(key, Optional.ofNullable(parsed));
+            return parsed;
+        } catch (Exception e) {
+            moduleJsonCache.put(key, Optional.empty());
+            return null;
+        }
+    }
+
+    private static boolean hasNonDefaultCapability(Map<String, Object> variant, String compGroup, String compModule) {
+        List<Object> caps = MiniJson.asList(variant.get("capabilities"));
+        if (caps.isEmpty()) return false;
+        for (Object co : caps) {
+            Map<String, Object> cm = MiniJson.asMap(co);
+            if (cm == null) continue;
+            String cg = MiniJson.asString(cm.get("group"));
+            String cn = MiniJson.asString(cm.get("name"));
+            if (!cg.equals(compGroup) || !cn.equals(compModule)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int parseIntOr(String s, int def) {
+        if (s == null || s.isEmpty()) return def;
+        try { return Integer.parseInt(s.trim()); } catch (NumberFormatException e) { return def; }
+    }
+
+    private static String extractGmmVersion(Map<String, Object> depObj) {
+        Map<String, Object> verObj = MiniJson.asMap(depObj.get("version"));
+        if (verObj == null) return "";
+        String v = MiniJson.asString(verObj.get("strictly"));
+        if (v.isEmpty()) v = MiniJson.asString(verObj.get("requires"));
+        if (v.isEmpty()) v = MiniJson.asString(verObj.get("prefers"));
+        return cleanVersionSpec(v);
+    }
+
+    private static List<Coord> parseGmmDeps(Map<String, Object> variant) {
+        List<Coord> out = new ArrayList<>();
+        for (Object dobj : MiniJson.asList(variant.get("dependencies"))) {
+            Map<String, Object> dm = MiniJson.asMap(dobj);
+            if (dm == null) continue;
+            String dg = MiniJson.asString(dm.get("group"));
+            String da = MiniJson.asString(dm.get("module"));
+            if (dg.isEmpty() || da.isEmpty()) continue;
+            String dv = extractGmmVersion(dm);
+            Map<String, String> dAttrs = MiniJson.asStringMap(dm.get("attributes"));
+            String dCat = dAttrs.getOrDefault("org.gradle.category", "");
+            boolean isPlat = dCat.equals("platform") || dCat.equals("enforced-platform");
+            Set<String> excs = new HashSet<>();
+            for (Object eo : MiniJson.asList(dm.get("excludes"))) {
+                Map<String, Object> em = MiniJson.asMap(eo);
+                if (em == null) continue;
+                String eg = MiniJson.asString(em.get("group"));
+                String emod = MiniJson.asString(em.get("module"));
+                if (!eg.isEmpty() && !emod.isEmpty()) excs.add(eg + ":" + emod);
+            }
+            out.add(new Coord(dg, da, dv, isPlat, excs));
+        }
+        return out;
+    }
+
+    private static Map<String, String> parseGmmConstraints(Map<String, Object> variant) {
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Object cobj : MiniJson.asList(variant.get("dependencyConstraints"))) {
+            Map<String, Object> cm = MiniJson.asMap(cobj);
+            if (cm == null) continue;
+            String cg = MiniJson.asString(cm.get("group"));
+            String ca = MiniJson.asString(cm.get("module"));
+            String cv = extractGmmVersion(cm);
+            if (!cg.isEmpty() && !ca.isEmpty() && !cv.isEmpty()) {
+                String ga = cg + ":" + ca;
+                if (shouldReplaceVersion(out.get(ga), cv)) {
+                    out.put(ga, cv);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static final class CandidateVariant {
+        final Map<String, Object> obj;
+        final Map<String, String> attrs;
+        final String name;
+        final int usageRank;
+        final int platformRank;
+        final int buildTypeRank;
+        final int elementsRank;
+        final int bundlingRank;
+        final int jvmVersion;
+        final int extraAttrCount;
+        final int payloadRank;
+
+        CandidateVariant(Map<String, Object> obj, Map<String, String> attrs, String name,
+                         int usageRank, int platformRank, int buildTypeRank, int elementsRank,
+                         int bundlingRank, int jvmVersion, int extraAttrCount, int payloadRank) {
+            this.obj = obj;
+            this.attrs = attrs;
+            this.name = name;
+            this.usageRank = usageRank;
+            this.platformRank = platformRank;
+            this.buildTypeRank = buildTypeRank;
+            this.elementsRank = elementsRank;
+            this.bundlingRank = bundlingRank;
+            this.jvmVersion = jvmVersion;
+            this.extraAttrCount = extraAttrCount;
+            this.payloadRank = payloadRank;
+        }
     }
 
     private ModuleVariant tryParseModuleVariant(String group, String artifact, String version, boolean isAndroid, boolean isRuntime, ResolveResult stats) {
-        Path mp = locateFile(group, artifact, version, artifact + "-" + version + ".module", stats);
-        if (mp == null) return null;
-        try {
-            String json = Files.readString(mp, StandardCharsets.UTF_8);
-            int vIdx = json.indexOf("\"variants\"");
-            if (vIdx < 0) return null;
-            int arrStart = json.indexOf('[', vIdx);
-            int arrEnd = findMatching(json, arrStart, '[', ']');
-            if (arrStart < 0 || arrEnd < 0) return null;
+        Map<String, Object> root = loadModuleJson(group, artifact, version, stats);
+        if (root == null) return null;
 
-            List<String> variants = splitJsonObjectsInArray(json.substring(arrStart + 1, arrEnd));
-            String bestVar = null;
-            int bestScore = -1;
-            for (String vObj : variants) {
-                String name = jsonStringField(vObj, "name");
+        List<Object> variants = MiniJson.asList(root.get("variants"));
+        if (variants.isEmpty()) return null;
+
+        Map<String, Object> comp = MiniJson.asMap(root.get("component"));
+        String compGroup = comp != null ? MiniJson.asString(comp.get("group")) : group;
+        String compModule = comp != null ? MiniJson.asString(comp.get("module")) : artifact;
+        if (compGroup.isEmpty()) compGroup = group;
+        if (compModule.isEmpty()) compModule = artifact;
+
+        int maxJvm = Math.max(21, Runtime.version().feature());
+        List<CandidateVariant> compatible = new ArrayList<>();
+
+        for (Object vo : variants) {
+            Map<String, Object> vObj = MiniJson.asMap(vo);
+            if (vObj == null) continue;
+
+            String name = MiniJson.asString(vObj.get("name"));
+            Map<String, String> attrs = MiniJson.asStringMap(vObj.get("attributes"));
+
+            // Step 1: Gradle Compatibility Filtering (purely attribute & capability driven)
+            if (hasNonDefaultCapability(vObj, compGroup, compModule)) continue;
+            if (attrs.containsKey("org.gradle.docstype")) continue;
+
+            String category = attrs.getOrDefault("org.gradle.category", "");
+            if (!category.isEmpty() && !category.equals("library")) continue;
+
+            String usage = attrs.getOrDefault("org.gradle.usage", "");
+            if (!usage.isEmpty() && !usage.equals("java-api") && !usage.equals("java-runtime")
+                    && !usage.equals("kotlin-api") && !usage.equals("kotlin-runtime")) {
+                continue;
+            }
+
+            String platType = attrs.getOrDefault("org.jetbrains.kotlin.platform.type", "");
+            String targetEnv = attrs.getOrDefault("org.gradle.jvm.environment", "");
+            if (isAndroid) {
+                if (!platType.isEmpty() && !platType.equals("androidJvm") && !platType.equals("jvm")) continue;
+                if (!targetEnv.isEmpty() && !targetEnv.equals("android") && !targetEnv.equals("standard-jvm")) continue;
+            } else {
+                if (!platType.isEmpty() && !platType.equals("jvm")) continue;
+                if (!targetEnv.isEmpty() && !targetEnv.equals("standard-jvm")) continue;
+            }
+
+            String jvmVerStr = attrs.getOrDefault("org.gradle.jvm.version", "");
+            int jvmVer = parseIntOr(jvmVerStr, 0);
+            if (jvmVer > maxJvm) continue;
+
+            // Legacy attribute-less fallback guard only when variant has zero attributes
+            if (attrs.isEmpty()) {
                 String nl = name.toLowerCase();
-                Map<String, String> attrs = jsonObjectStringFields(vObj, "attributes");
-
-                // Skip non-library/documentation/metadata/platform-incompatible variants via GMM attributes first
-                String category = attrs.getOrDefault("org.gradle.category", "");
-                if (category.equals("documentation") || category.equals("verification") ||
-                    category.equals("platform") || category.equals("enforced-platform")) {
-                    continue;
-                }
-                String usage = attrs.getOrDefault("org.gradle.usage", "");
-                String platType = attrs.getOrDefault("org.jetbrains.kotlin.platform.type", "");
-                String buildType = attrs.getOrDefault("com.android.build.api.attributes.BuildTypeAttr", "");
-                String targetEnv = attrs.getOrDefault("org.gradle.jvm.environment", "");
-
-                if (!platType.isEmpty() && !platType.equals("jvm") && !platType.equals("androidJvm")) continue;
-                if (nl.contains("source") || nl.contains("javadoc") || nl.contains("metadata") ||
-                    nl.contains("ios") || nl.contains("macos") || nl.contains("linux") ||
-                    nl.contains("mingw") || nl.contains("js") || nl.contains("wasm") ||
-                    nl.contains("tvos") || nl.contains("watchos") || nl.contains("native")) {
-                    continue;
-                }
-                if (!usage.isEmpty() && !usage.equals("java-api") && !usage.equals("java-runtime") &&
-                    !usage.equals("kotlin-api") && !usage.equals("kotlin-runtime")) {
-                    continue;
-                }
-
-                int score = 0;
-                boolean wantsApi = !isRuntime;
-                if (isAndroid) {
-                    if (platType.equals("androidJvm") || targetEnv.equals("android")) score += 60;
-                    else if (platType.equals("jvm") || targetEnv.equals("standard-jvm")) score += 30;
-                    else if (nl.contains("android")) score += 40;
-                    else if (nl.contains("jvm")) score += 20;
-
-                    if (buildType.equals("debug")) score += 8;
-                    else if (buildType.equals("release")) score += 6;
-                    else if (nl.contains("release")) score += 4;
-                } else {
-                    if (platType.equals("androidJvm") || targetEnv.equals("android")) continue;
-                    if (platType.equals("jvm") || targetEnv.equals("standard-jvm")) score += 60;
-                    else if (nl.contains("jvm")) score += 40;
-                    else if (nl.contains("android")) continue;
-                }
-
-                if (wantsApi) {
-                    if (usage.equals("java-api") || usage.equals("kotlin-api")) score += 25;
-                    else if (nl.contains("api")) score += 15;
-                } else {
-                    if (usage.equals("java-runtime") || usage.equals("kotlin-runtime")) score += 25;
-                    else if (nl.contains("runtime")) score += 15;
-                }
-                if (category.equals("library")) score += 5;
-                if (nl.contains("compile")) score += 3;
-
-                if (score > bestScore && (vObj.contains("\"files\"") || vObj.contains("\"available-at\"") || vObj.contains("\"dependencies\""))) {
-                    bestScore = score;
-                    bestVar = vObj;
-                }
-            }
-            if (bestVar == null) return null;
-
-            ModuleVariant out = new ModuleVariant();
-            // available-at redirect (common in KMP umbrella modules)
-            int availIdx = bestVar.indexOf("\"available-at\"");
-            if (availIdx >= 0) {
-                int os = bestVar.indexOf('{', availIdx);
-                int oe = findMatching(bestVar, os, '{', '}');
-                if (os >= 0 && oe > os) {
-                    String ab = bestVar.substring(os, oe + 1);
-                    String rg = jsonStringField(ab, "group");
-                    String ra = jsonStringField(ab, "module");
-                    String rv = jsonStringField(ab, "version");
-                    if (!rg.isEmpty() && !ra.isEmpty()) {
-                        out.redirectModule = rg + ":" + ra + ":" + rv;
-                        return out;
-                    }
-                }
+                if (nl.contains("source") || nl.contains("javadoc") || nl.contains("metadata")) continue;
             }
 
-            // Pick jar/aar file name
-            int fIdx = bestVar.indexOf("\"files\"");
-            if (fIdx >= 0) {
-                int fs = bestVar.indexOf('[', fIdx);
-                int fe = findMatching(bestVar, fs, '[', ']');
-                if (fs >= 0 && fe > fs) {
-                    for (String fo : splitJsonObjectsInArray(bestVar.substring(fs + 1, fe))) {
-                        String fn = jsonStringField(fo, "name");
-                        if (fn.endsWith(".jar") || fn.endsWith(".aar")) {
-                            out.fileName = fn;
-                            break;
-                        }
-                    }
-                }
+            // Step 2: Precedence-ordered Disambiguation ranks (higher is better)
+            int usageRank;
+            if (!isRuntime) {
+                if (usage.equals("java-api") || usage.equals("kotlin-api")) usageRank = 3;
+                else if (usage.equals("java-runtime") || usage.equals("kotlin-runtime")) usageRank = 1;
+                else usageRank = 2;
+            } else {
+                if (usage.equals("java-runtime") || usage.equals("kotlin-runtime")) usageRank = 3;
+                else if (usage.equals("java-api") || usage.equals("kotlin-api")) usageRank = 1;
+                else usageRank = 2;
             }
 
-            // Dependencies inside the chosen variant
-            int dIdx = bestVar.indexOf("\"dependencies\"");
-            if (dIdx >= 0) {
-                int ds = bestVar.indexOf('[', dIdx);
-                int de = findMatching(bestVar, ds, '[', ']');
-                if (ds >= 0 && de > ds) {
-                    for (String dobj : splitJsonObjectsInArray(bestVar.substring(ds + 1, de))) {
-                        String dg = jsonStringField(dobj, "group");
-                        String dm = jsonStringField(dobj, "module");
-                        String dv = "";
-                        int verIdx = dobj.indexOf("\"version\"");
-                        if (verIdx >= 0) {
-                            int vs = dobj.indexOf('{', verIdx);
-                            int ve = findMatching(dobj, vs, '{', '}');
-                            if (vs >= 0 && ve > vs) {
-                                String vb = dobj.substring(vs, ve + 1);
-                                dv = jsonStringField(vb, "requires");
-                                if (dv.isEmpty()) dv = jsonStringField(vb, "strictly");
-                                if (dv.isEmpty()) dv = jsonStringField(vb, "prefers");
-                            }
-                        }
-                        boolean isPlat = dobj.contains("\"platform\"");
-                        if (!dg.isEmpty() && !dm.isEmpty()) {
-                            out.deps.add(new Coord(dg, dm, dv, isPlat, Collections.emptySet()));
-                        }
-                    }
-                }
+            int platformRank;
+            if (isAndroid) {
+                if (platType.equals("androidJvm") || targetEnv.equals("android")) platformRank = 3;
+                else if (platType.equals("jvm") || targetEnv.equals("standard-jvm")) platformRank = 2;
+                else platformRank = 1;
+            } else {
+                if (platType.equals("jvm") || targetEnv.equals("standard-jvm")) platformRank = 3;
+                else platformRank = 1;
             }
-            return out;
-        } catch (Exception e) {
-            return null;
+
+            String buildType = attrs.getOrDefault("com.android.build.api.attributes.BuildTypeAttr", "");
+            int buildTypeRank = 0;
+            if (isAndroid) {
+                if (buildType.equals("debug")) buildTypeRank = 3;
+                else if (buildType.equals("release")) buildTypeRank = 2;
+                else if (buildType.isEmpty()) buildTypeRank = 1;
+                else buildTypeRank = 0;
+            }
+
+            String libElem = attrs.getOrDefault("org.gradle.libraryelements", "");
+            int elementsRank;
+            if (isAndroid) {
+                elementsRank = libElem.equals("aar") ? 3 : (libElem.equals("jar") || libElem.equals("classes") ? 2 : (libElem.isEmpty() ? 1 : 0));
+            } else {
+                elementsRank = (libElem.equals("jar") || libElem.equals("classes")) ? 3 : (libElem.isEmpty() ? 2 : (libElem.equals("aar") ? 1 : 0));
+            }
+
+            String bundling = attrs.getOrDefault("org.gradle.dependency.bundling", "");
+            int bundlingRank = bundling.equals("external") ? 2 : (bundling.isEmpty() ? 1 : 0);
+
+            // Step 3: Extra unrequested attributes count (lower is better per Gradle spec)
+            int extraAttrs = 0;
+            for (String k : attrs.keySet()) {
+                if (!KNOWN_CONSUMER_ATTRS.contains(k)) extraAttrs++;
+            }
+
+            boolean hasPayload = vObj.containsKey("available-at")
+                    || !MiniJson.asList(vObj.get("files")).isEmpty()
+                    || !MiniJson.asList(vObj.get("dependencies")).isEmpty()
+                    || !MiniJson.asList(vObj.get("dependencyConstraints")).isEmpty();
+            int payloadRank = hasPayload ? 1 : 0;
+
+            compatible.add(new CandidateVariant(
+                    vObj, attrs, name, usageRank, platformRank, buildTypeRank,
+                    elementsRank, bundlingRank, jvmVer, extraAttrs, payloadRank));
         }
+
+        if (compatible.isEmpty()) return null;
+
+        compatible.sort((a, b) -> {
+            int c;
+            if ((c = Integer.compare(b.platformRank, a.platformRank)) != 0) return c;
+            if ((c = Integer.compare(b.usageRank, a.usageRank)) != 0) return c;
+            if ((c = Integer.compare(b.buildTypeRank, a.buildTypeRank)) != 0) return c;
+            if ((c = Integer.compare(a.extraAttrCount, b.extraAttrCount)) != 0) return c; // fewer extra attrs wins
+            if ((c = Integer.compare(b.bundlingRank, a.bundlingRank)) != 0) return c;
+            if ((c = Integer.compare(b.elementsRank, a.elementsRank)) != 0) return c;
+            if ((c = Integer.compare(b.jvmVersion, a.jvmVersion)) != 0) return c;
+            if ((c = Integer.compare(b.payloadRank, a.payloadRank)) != 0) return c;
+            return a.name.compareTo(b.name);
+        });
+
+        Map<String, Object> bestVar = compatible.get(0).obj;
+        ModuleVariant out = new ModuleVariant();
+        out.constraints.putAll(parseGmmConstraints(bestVar));
+
+        // 1. available-at redirect (common in KMP umbrella modules)
+        Map<String, Object> avail = MiniJson.asMap(bestVar.get("available-at"));
+        if (avail != null) {
+            String rg = MiniJson.asString(avail.get("group"));
+            String ra = MiniJson.asString(avail.get("module"));
+            String rv = MiniJson.asString(avail.get("version"));
+            if (!rg.isEmpty() && !ra.isEmpty()) {
+                out.redirectModule = rg + ":" + ra + ":" + rv;
+                return out;
+            }
+        }
+
+        // 2. Pick primary jar/aar file name
+        for (Object fo : MiniJson.asList(bestVar.get("files"))) {
+            Map<String, Object> fm = MiniJson.asMap(fo);
+            if (fm == null) continue;
+            String fn = MiniJson.asString(fm.get("name"));
+            if ((fn.endsWith(".jar") || fn.endsWith(".aar"))
+                    && !fn.endsWith("-sources.jar") && !fn.endsWith("-javadoc.jar")) {
+                out.fileName = fn;
+                break;
+            }
+        }
+
+        // 3. Dependencies inside the chosen variant
+        out.deps.addAll(parseGmmDeps(bestVar));
+        return out;
     }
 
     private static boolean shouldReplaceVersion(String existing, String candidate) {
@@ -863,98 +1030,158 @@ public final class MavenResolver {
         return el == null ? "" : el.getTextContent().trim();
     }
 
-    private static int findMatching(String s, int openIdx, char openCh, char closeCh) {
-        if (openIdx < 0 || openIdx >= s.length() || s.charAt(openIdx) != openCh) return -1;
-        int depth = 0;
-        boolean inStr = false, esc = false;
-        for (int i = openIdx; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (esc) { esc = false; continue; }
-            if (inStr) {
-                if (c == '\\') esc = true;
-                else if (c == '"') inStr = false;
-                continue;
+    // --- Zero-Dependency RFC 8259 JSON Parser for Gradle Module Metadata (.module) ---
+
+    static final class MiniJson {
+        private final String src;
+        private int pos = 0;
+
+        private MiniJson(String src) { this.src = src; }
+
+        static Object parse(String json) {
+            if (json == null || json.isEmpty()) return null;
+            MiniJson p = new MiniJson(json);
+            return p.readValue();
+        }
+
+        @SuppressWarnings("unchecked")
+        static Map<String, Object> asMap(Object o) {
+            return (o instanceof Map) ? (Map<String, Object>) o : null;
+        }
+
+        @SuppressWarnings("unchecked")
+        static List<Object> asList(Object o) {
+            return (o instanceof List) ? (List<Object>) o : Collections.emptyList();
+        }
+
+        static String asString(Object o) {
+            if (o == null) return "";
+            if (o instanceof String s) return s;
+            if (o instanceof Number || o instanceof Boolean) return o.toString();
+            return "";
+        }
+
+        static Map<String, String> asStringMap(Object o) {
+            Map<String, Object> m = asMap(o);
+            if (m == null || m.isEmpty()) return Collections.emptyMap();
+            Map<String, String> out = new LinkedHashMap<>();
+            for (var e : m.entrySet()) {
+                String v = asString(e.getValue());
+                if (!v.isEmpty()) out.put(e.getKey(), v);
             }
-            if (c == '"') inStr = true;
-            else if (c == openCh) depth++;
-            else if (c == closeCh) {
-                depth--;
-                if (depth == 0) return i;
+            return out;
+        }
+
+        private void skipWs() {
+            while (pos < src.length()) {
+                char c = src.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') pos++;
+                else break;
             }
         }
-        return -1;
-    }
 
-    private static List<String> splitJsonObjectsInArray(String body) {
-        List<String> out = new ArrayList<>();
-        int i = 0;
-        while (i < body.length()) {
-            int s = body.indexOf('{', i);
-            if (s < 0) break;
-            int e = findMatching(body, s, '{', '}');
-            if (e < 0) break;
-            out.add(body.substring(s, e + 1));
-            i = e + 1;
+        private Object readValue() {
+            skipWs();
+            if (pos >= src.length()) return null;
+            char c = src.charAt(pos);
+            if (c == '{') return readObject();
+            if (c == '[') return readArray();
+            if (c == '"') return readString();
+            if (c == 't' && src.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
+            if (c == 'f' && src.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
+            if (c == 'n' && src.startsWith("null", pos)) { pos += 4; return null; }
+            return readNumber();
         }
-        return out;
-    }
 
-    private static String jsonStringField(String obj, String key) {
-        String pat = "\"" + key + "\"";
-        int idx = obj.indexOf(pat);
-        if (idx < 0) return "";
-        int col = obj.indexOf(':', idx + pat.length());
-        if (col < 0) return "";
-        int q1 = obj.indexOf('"', col + 1);
-        if (q1 < 0) return "";
-        int q2 = q1 + 1;
-        while (q2 < obj.length()) {
-            if (obj.charAt(q2) == '\\') { q2 += 2; continue; }
-            if (obj.charAt(q2) == '"') break;
-            q2++;
+        private Map<String, Object> readObject() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            pos++; // '{'
+            skipWs();
+            if (pos < src.length() && src.charAt(pos) == '}') { pos++; return map; }
+            while (pos < src.length()) {
+                skipWs();
+                if (pos >= src.length() || src.charAt(pos) != '"') break;
+                String key = readString();
+                skipWs();
+                if (pos >= src.length() || src.charAt(pos) != ':') break;
+                pos++; // ':'
+                Object val = readValue();
+                map.put(key, val);
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ',') { pos++; continue; }
+                if (pos < src.length() && src.charAt(pos) == '}') { pos++; break; }
+                break;
+            }
+            return map;
         }
-        return q2 < obj.length() ? obj.substring(q1 + 1, q2) : "";
-    }
 
-    private static Map<String, String> jsonObjectStringFields(String parentObj, String key) {
-        Map<String, String> map = new HashMap<>();
-        String pat = "\"" + key + "\"";
-        int idx = parentObj.indexOf(pat);
-        if (idx < 0) return map;
-        int col = parentObj.indexOf(':', idx + pat.length());
-        if (col < 0) return map;
-        int s = parentObj.indexOf('{', col + 1);
-        int e = findMatching(parentObj, s, '{', '}');
-        if (s < 0 || e <= s) return map;
-        String body = parentObj.substring(s + 1, e);
-        int i = 0;
-        while (i < body.length()) {
-            int k1 = body.indexOf('"', i);
-            if (k1 < 0) break;
-            int k2 = body.indexOf('"', k1 + 1);
-            if (k2 < 0) break;
-            String k = body.substring(k1 + 1, k2);
-            int c = body.indexOf(':', k2 + 1);
-            if (c < 0) break;
-            int p = c + 1;
-            while (p < body.length() && Character.isWhitespace(body.charAt(p))) p++;
-            if (p < body.length() && body.charAt(p) == '"') {
-                int v2 = p + 1;
-                while (v2 < body.length()) {
-                    if (body.charAt(v2) == '\\') { v2 += 2; continue; }
-                    if (body.charAt(v2) == '"') break;
-                    v2++;
+        private List<Object> readArray() {
+            List<Object> list = new ArrayList<>();
+            pos++; // '['
+            skipWs();
+            if (pos < src.length() && src.charAt(pos) == ']') { pos++; return list; }
+            while (pos < src.length()) {
+                list.add(readValue());
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ',') { pos++; continue; }
+                if (pos < src.length() && src.charAt(pos) == ']') { pos++; break; }
+                break;
+            }
+            return list;
+        }
+
+        private String readString() {
+            pos++; // '"'
+            StringBuilder sb = new StringBuilder();
+            while (pos < src.length()) {
+                char c = src.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c == '\\' && pos < src.length()) {
+                    char e = src.charAt(pos++);
+                    switch (e) {
+                        case '"', '\\', '/' -> sb.append(e);
+                        case 'b' -> sb.append('\b');
+                        case 'f' -> sb.append('\f');
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        case 'u' -> {
+                            if (pos + 4 <= src.length()) {
+                                try {
+                                    sb.append((char) Integer.parseInt(src.substring(pos, pos + 4), 16));
+                                    pos += 4;
+                                } catch (NumberFormatException ex) {
+                                    sb.append("\\u");
+                                }
+                            }
+                        }
+                        default -> sb.append(e);
+                    }
+                } else {
+                    sb.append(c);
                 }
-                if (v2 < body.length()) {
-                    map.put(k, body.substring(p + 1, v2));
-                    i = v2 + 1;
-                    continue;
-                }
             }
-            int nextComma = body.indexOf(',', p);
-            i = nextComma < 0 ? body.length() : nextComma + 1;
+            return sb.toString();
         }
-        return map;
+
+        private Object readNumber() {
+            int start = pos;
+            if (pos < src.length() && src.charAt(pos) == '-') pos++;
+            boolean isFloat = false;
+            while (pos < src.length()) {
+                char c = src.charAt(pos);
+                if (c >= '0' && c <= '9') { pos++; }
+                else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') { isFloat = true; pos++; }
+                else break;
+            }
+            String numStr = src.substring(start, pos);
+            if (numStr.isEmpty()) { pos++; return null; }
+            try {
+                return isFloat ? Double.parseDouble(numStr) : Long.parseLong(numStr);
+            } catch (NumberFormatException e) {
+                return numStr;
+            }
+        }
     }
 
     /**

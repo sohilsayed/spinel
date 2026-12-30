@@ -1981,7 +1981,7 @@ int main(int argc, char** argv) {
             if (!eff_deps.empty()) {
                 bool is_android_mod = lm.is_android_app() || lm.is_android_lib() || !lm.namespace_name.empty();
                 std::vector<std::string> key_parts = {
-                    "v6",
+                    "v7",
                     is_android_mod ? "android" : "jvm",
                     offline ? "offline" : "online"
                 };
