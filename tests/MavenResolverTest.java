@@ -279,6 +279,79 @@ public final class MavenResolverTest {
             check(!containsFile(res4.compileFiles, "kmp-mod-experimental-1.0.0.jar"),
                     "extra-attribute variant loses tie-breaker");
 
+            // 5. Deferred versionless root resolved via transitive dependencyConstraints (lifecycle-viewmodel-compose pattern)
+            writeArtifact(mods, "org.example", "lifecycle-core", "2.11.0", "lifecycle-core-2.11.0.module", """
+                {
+                  "formatVersion": "1.1",
+                  "component": { "group": "org.example", "module": "lifecycle-core", "version": "2.11.0" },
+                  "variants": [
+                    {
+                      "name": "apiElements",
+                      "attributes": { "org.gradle.category": "library", "org.gradle.usage": "java-api" },
+                      "files": [{ "name": "lifecycle-core-2.11.0.jar" }],
+                      "dependencyConstraints": [
+                        { "group": "org.example", "module": "lifecycle-compose", "version": { "requires": "2.11.0" } }
+                      ]
+                    }
+                  ]
+                }
+                """);
+            writeArtifact(mods, "org.example", "lifecycle-core", "2.11.0", "lifecycle-core-2.11.0.jar", "PK");
+            writeArtifact(mods, "org.example", "lifecycle-compose", "2.11.0", "lifecycle-compose-2.11.0.jar", "PK");
+
+            MavenResolver r5 = new MavenResolver(tmpHome, Collections.emptyList(), true, true);
+            MavenResolver.ResolveResult res5 = r5.resolve(
+                    List.of(
+                            new MavenResolver.Coord("org.example", "lifecycle-compose", "", false, Collections.emptySet()),
+                            new MavenResolver.Coord("org.example", "lifecycle-core", "2.11.0", false, Collections.emptySet())
+                    ),
+                    "android", "compile");
+            check(containsFile(res5.compileFiles, "lifecycle-compose-2.11.0.jar"),
+                    "versionless root resolves via transitive dependencyConstraint");
+            check(res5.warnings.isEmpty(),
+                    "resolved deferred versionless root emits zero warnings");
+
+            // 6. CodegenRunner ViewBinding regression: @android:id/*, tools:viewBindingType, tools:viewBindingIgnore
+            Path vbRes = tmpHome.resolve("vb-res");
+            Path vbOut = tmpHome.resolve("vb-out");
+            Files.createDirectories(vbRes.resolve("layout"));
+            Files.createDirectories(vbRes.resolve("layout-land"));
+            Files.writeString(vbRes.resolve("layout/sample_panel.xml"), """
+                <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+                    xmlns:tools="http://schemas.android.com/tools">
+                    <TextView android:id="@android:id/empty" />
+                    <com.google.android.material.bottomnavigation.BottomNavigationView
+                        android:id="@+id/navigation_view"
+                        tools:viewBindingType="com.google.android.material.navigation.NavigationBarView" />
+                </FrameLayout>
+                """, StandardCharsets.UTF_8);
+            Files.writeString(vbRes.resolve("layout-land/sample_panel.xml"), """
+                <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+                    xmlns:tools="http://schemas.android.com/tools">
+                    <com.google.android.material.navigationrail.NavigationRailView
+                        android:id="@+id/navigation_view"
+                        tools:viewBindingType="com.google.android.material.navigation.NavigationBarView" />
+                </FrameLayout>
+                """, StandardCharsets.UTF_8);
+            Files.writeString(vbRes.resolve("layout/ignored_layout.xml"), """
+                <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+                    xmlns:tools="http://schemas.android.com/tools"
+                    tools:viewBindingIgnore="true">
+                    <TextView android:id="@+id/never_generated" />
+                </FrameLayout>
+                """, StandardCharsets.UTF_8);
+            CodegenRunner.Result vbResOut = CodegenRunner.runViewBinding(vbRes, "demo.app", vbOut);
+            check(vbResOut.code == 0, "ViewBinding codegen succeeds");
+            Path genBinding = vbOut.resolve("demo/app/databinding/SamplePanelBinding.java");
+            check(Files.isRegularFile(genBinding), "SamplePanelBinding.java generated");
+            check(!Files.exists(vbOut.resolve("demo/app/databinding/IgnoredLayoutBinding.java")),
+                    "tools:viewBindingIgnore skips layout");
+            String gb = Files.readString(genBinding, StandardCharsets.UTF_8);
+            check(gb.contains("public final android.widget.TextView empty;") && gb.contains("findViewById(android.R.id.empty)"),
+                    "@android:id/empty generates android.R.id.empty binding field");
+            check(gb.contains("public final com.google.android.material.navigation.NavigationBarView navigationView;"),
+                    "tools:viewBindingType preserved across layout and layout-land");
+
             if (failures == 0) {
                 System.out.println("[PASS] All MavenResolver GMM 1.1 tests passed!");
             } else {

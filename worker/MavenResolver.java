@@ -213,6 +213,20 @@ public final class MavenResolver {
         final Set<String> visitedBoms = new HashSet<>();
         final Set<String> expanded = new HashSet<>();
         final ArrayDeque<Coord> queue = new ArrayDeque<>();
+        final List<Coord> pendingVersionless = new ArrayList<>();
+    }
+
+    private void drainPendingVersionless(GraphState st) {
+        if (st.pendingVersionless.isEmpty()) return;
+        Iterator<Coord> it = st.pendingVersionless.iterator();
+        while (it.hasNext()) {
+            Coord p = it.next();
+            String v = st.constraints.getOrDefault(p.ga(), st.managedVer.getOrDefault(p.ga(), ""));
+            if (!v.isEmpty()) {
+                it.remove();
+                enqueueNode(st, p.group, p.artifact, v, false, p.exclusions);
+            }
+        }
     }
 
     private static boolean isExcluded(Set<String> exclusions, String group, String artifact) {
@@ -243,6 +257,7 @@ public final class MavenResolver {
                         st.activeExclusions.getOrDefault(ga, Collections.emptySet())));
             }
         }
+        drainPendingVersionless(st);
     }
 
     private String applyConstraint(GraphState st, String ga, String candidateVer) {
@@ -325,6 +340,7 @@ public final class MavenResolver {
                     collectBomManagedVersions(imp.group, imp.artifact, imp.version, st, isAndroid, isRuntime || isTest);
                 }
             }
+            drainPendingVersionless(st);
             st.resolvedModuleFlag.put(cur.ga(), !pom.packaging.equals("pom"));
             for (PomDep dep : pom.deps) {
                 if (dep.optional) continue;
@@ -357,7 +373,7 @@ public final class MavenResolver {
             if (r.isPlatform) continue;
             String v = r.version.isEmpty() ? st.managedVer.getOrDefault(r.ga(), "") : r.version;
             if (v.isEmpty()) {
-                if (res != null) res.warnings.add("No version resolved for " + r.ga());
+                st.pendingVersionless.add(r);
                 continue;
             }
             enqueueNode(st, r.group, r.artifact, v, false, r.exclusions);
@@ -373,6 +389,8 @@ public final class MavenResolver {
 
         GraphState st = seedGraph(roots, isAndroid, isRuntime, isTest, res);
         runGraphBfs(st, isAndroid, isRuntime, isTest, res);
+        drainPendingVersionless(st);
+        runGraphBfs(st, isAndroid, isRuntime, isTest, res);
 
         // AGP consistency: Android compileClasspath aligns versions with runtimeClasspath
         // (mirrors AGP's `compileClasspath.shouldResolveConsistentlyWith(runtimeClasspath)`).
@@ -382,6 +400,12 @@ public final class MavenResolver {
             ResolveResult dummy = new ResolveResult();
             GraphState rtState = seedGraph(roots, true, true, false, null);
             runGraphBfs(rtState, true, true, false, dummy);
+
+            // Also propagate any runtime constraints/managed versions to still-pending versionless roots
+            for (var ce : rtState.constraints.entrySet()) recordConstraint(st, ce.getKey(), ce.getValue());
+            for (var me : rtState.managedVer.entrySet()) st.managedVer.putIfAbsent(me.getKey(), me.getValue());
+            drainPendingVersionless(st);
+            if (!st.queue.isEmpty()) runGraphBfs(st, true, false, false, res);
 
             for (int iter = 0; iter < 3; iter++) {
                 boolean anyUpgraded = false;
@@ -401,6 +425,10 @@ public final class MavenResolver {
                 if (!anyUpgraded) break;
                 runGraphBfs(st, true, false, false, res);
             }
+        }
+
+        for (Coord p : st.pendingVersionless) {
+            res.warnings.add("No version resolved for " + p.ga());
         }
 
         // Materialize artifact files (.jar / .aar) in parallel (up to 4 threads) for fast cold downloads

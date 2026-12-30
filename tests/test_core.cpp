@@ -1,6 +1,7 @@
 #include "../src/android_tools.hpp"
 #include "../src/classpath.hpp"
 #include "../src/hash.hpp"
+#include "../src/plugin_codegen.hpp"
 #include "../src/project_loader.hpp"
 #include "../src/toml_parser.hpp"
 #include "../src/json.hpp"
@@ -380,6 +381,131 @@ static void test_typed_classpath() {
     CHECK(lp.non_transitive_r_class() == false, "non_transitive_r_class honors gradle.properties=false");
 }
 
+static void test_plugin_codegen_and_res_cache() {
+    // 1. Catalog plugin alias resolution + lowercase normalization
+    std::string toml = R"(
+[plugins]
+about-libraries = { id = "com.mikepenz.aboutLibraries.plugin", version = "11.0.0" }
+)";
+    std::map<std::string, spinel::VersionCatalog> cats;
+    cats["libs"] = spinel::parse_version_catalog_str("libs", toml);
+
+    fs::path tmp = fs::temp_directory_path() / "spinel_test_plugin_codegen";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "src" / "main" / "res" / "values-ar");
+    fs::create_directories(tmp / "src" / "main" / "res" / "values-b+zh+Hans");
+    {
+        std::ofstream mf(tmp / "src" / "main" / "AndroidManifest.xml");
+        mf << R"(<manifest><application android:localeConfig="@xml/custom_locales" android:backupRules="@xml/missing_backup"/></manifest>)";
+    }
+    spinel::LoadedModule lm;
+    lm.path = ":app";
+    lm.dir = tmp;
+    lm.manifest_file = (tmp / "src" / "main" / "AndroidManifest.xml").string();
+    lm.res_dirs.push_back((tmp / "src" / "main" / "res").string());
+    std::string script = R"(
+plugins {
+    id("com.android.application")
+    alias(libs.plugins.aboutLibraries)
+}
+android {
+    defaultConfig {
+        resValue("string", "app_label", "Spinel & Co")
+    }
+    androidResources {
+        generateLocaleConfig = true
+    }
+}
+)";
+    spinel::parse_build_script_into_module(script, tmp, cats, lm);
+    CHECK(lm.has_plugin("com.mikepenz.aboutlibraries.plugin"), "catalog camelCase plugin alias resolves to normalized lowercase ID");
+    CHECK(lm.res_values.size() == 1 && lm.res_values[0] == "string|app_label|Spinel & Co", "resValue parsed from defaultConfig");
+    CHECK(lm.generate_locale_config, "androidResources.generateLocaleConfig parsed");
+
+    fs::path synth = tmp / "gen-res";
+    bool ok = spinel::synthesize_android_resources(lm, {tmp / "src" / "main" / "res"}, synth);
+    CHECK(ok, "synthesize_android_resources returns true");
+    CHECK(fs::is_regular_file(synth / "raw" / "aboutlibraries.json"), "registry generates aboutlibraries.json");
+    CHECK(fs::is_regular_file(synth / "xml" / "custom_locales.xml"), "generic manifest localeConfig name honored");
+    std::string lc_body = spinel::pl_read_file(synth / "xml" / "custom_locales.xml");
+    CHECK(lc_body.find("android:name=\"ar\"") != std::string::npos &&
+          lc_body.find("android:name=\"zh-Hans\"") != std::string::npos, "BCP-47 locales scanned into custom_locales.xml");
+    std::string rv_body = spinel::pl_read_file(synth / "values" / "spinel_res_values.xml");
+    CHECK(rv_body.find("Spinel &amp; Co") != std::string::npos, "resValue XML-escaped properly");
+
+    // 2. Manifest missing-resource pre-check catches @xml/missing_backup while passing @xml/custom_locales
+    auto missing = spinel::find_missing_manifest_file_refs(
+        spinel::pl_read_file(lm.manifest_file), {tmp / "src" / "main" / "res", synth});
+    CHECK(missing.size() == 1 && missing[0] == "@xml/missing_backup", "manifest pre-check flags only missing @xml/@raw refs");
+
+    // 3. Codegen input digest + cache hit check
+    fs::path gen_r = tmp / "gen-r";
+    fs::create_directories(gen_r);
+    { std::ofstream jf(gen_r / "R.java"); jf << "public final class R {}"; }
+    std::string sig1 = spinel::compute_codegen_inputs_sig({tmp / "src" / "main" / "res", synth}, {}, {"r-v1", "demo.app"});
+    spinel::save_codegen_sig(gen_r / ".r.sig", sig1);
+    std::vector<std::string> cached;
+    CHECK(spinel::is_codegen_cache_fresh(gen_r / ".r.sig", sig1, gen_r, cached) && cached.size() == 1,
+          "codegen cache returns cached R.java on matching digest");
+    std::string sig2 = spinel::compute_codegen_inputs_sig({tmp / "src" / "main" / "res", synth}, {}, {"r-v1", "demo.other"});
+    std::vector<std::string> cached2;
+    CHECK(!spinel::is_codegen_cache_fresh(gen_r / ".r.sig", sig2, gen_r, cached2),
+          "codegen cache invalidates on digest mismatch");
+
+    // 4. Variant-aware build/generated/ directory filtering + productFlavors + androidComponents + optIn
+    std::vector<std::string> flvs = {"github", "fdroid", "playstore"};
+    CHECK(spinel::is_generated_dir_for_active_variant("debug", "debug", "", {}), "debug dir kept for debug variant");
+    CHECK(!spinel::is_generated_dir_for_active_variant("release", "debug", "", {}), "lowercase release dir rejected for debug variant");
+    CHECK(!spinel::is_generated_dir_for_active_variant("Release", "debug", "", {}), "Release dir rejected for debug variant");
+    CHECK(spinel::is_generated_dir_for_active_variant("githubDebug", "debug", "github", flvs), "active flavor debug dir kept");
+    CHECK(!spinel::is_generated_dir_for_active_variant("playstoreDebug", "debug", "github", flvs), "inactive flavor debug dir rejected");
+    CHECK(!spinel::is_generated_dir_for_active_variant("generateSafeArgsPlaystoreDebug", "debug", "github", flvs), "inactive SafeArgs dir rejected");
+    CHECK(spinel::is_generated_dir_for_active_variant("generateSafeArgsGithubDebug", "debug", "github", flvs), "active SafeArgs dir kept");
+
+    spinel::LoadedModule fm;
+    fm.path = ":app";
+    fm.dir = tmp;
+    fs::create_directories(tmp / "src" / "shared" / "java");
+    std::string fscript = R"(
+android {
+    productFlavors {
+        create("github") {
+            resValue("bool", "enable_updater", "true")
+        }
+        create("playstore") {
+            resValue("bool", "enable_updater", "false")
+        }
+    }
+    sourceSets {
+        named("github") {
+            kotlin.directories.add("src/shared/java")
+        }
+    }
+}
+androidComponents {
+    onVariants { variant ->
+        variant.buildConfigFields?.putAll(mapOf("IS_CI_BUILD" to BuildConfigField("boolean", false, null)))
+        variant.resValues.put(variant.makeResValueKey("bool", "enable_lastfm"), ResValue("false", null))
+    }
+}
+kotlin {
+    compilerOptions {
+        optIn.add("kotlin.RequiresOptIn")
+    }
+}
+)";
+    spinel::parse_build_script_into_module(fscript, tmp, cats, fm);
+    spinel::select_active_variant(fm, "debug");
+    CHECK(fm.active_flavor == "github", "default active_flavor selects first declared flavor");
+    CHECK(fm.res_values.size() == 2, "androidComponents makeResValueKey + active flavor resValue collected");
+    CHECK(fm.build_config_fields.size() == 1 && fm.build_config_fields[0] == "boolean|IS_CI_BUILD|false", "androidComponents BuildConfigField parsed");
+    CHECK(std::find(fm.free_compiler_args.begin(), fm.free_compiler_args.end(), "-opt-in=kotlin.RequiresOptIn") != fm.free_compiler_args.end(), "optIn.add mapped to -opt-in");
+    CHECK(!fm.source_dirs.empty(), "flavor sourceSet kotlin.directories.add merged");
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     test_json_parser();
     test_path_matching();
@@ -391,6 +517,7 @@ int main() {
     test_resolve_spinel_home();
     test_toml_and_project_loader();
     test_typed_classpath();
+    test_plugin_codegen_and_res_cache();
     if (failures == 0) {
         std::cout << "[PASS] All spinel core tests passed!\n";
         return 0;

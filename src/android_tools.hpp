@@ -502,21 +502,32 @@ inline std::string generate_build_config(
     const std::string& version_code,
     const std::string& version_name,
     const std::vector<std::string>& extra_fields,
-    const fs::path& mod_out
+    const fs::path& mod_out,
+    const std::string& flavor = ""
 ) {
     if (ns.empty()) return "";
     std::string pkg_rel = ns;
     for (char& c : pkg_rel) if (c == '.') c = '/';
     fs::path out_file = mod_out / "gen-buildconfig" / pkg_rel / "BuildConfig.java";
 
+    std::string build_type = variant;
+    if (!flavor.empty()) {
+        std::string vl = variant;
+        for (char& c : vl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        build_type = (vl.find("release") != std::string::npos) ? "release" : "debug";
+    }
+
     std::ostringstream ss;
     ss << "package " << ns << ";\n\n"
        << "public final class BuildConfig {\n"
-       << "  public static final boolean DEBUG = " << (variant == "debug" ? "true" : "false") << ";\n";
+       << "  public static final boolean DEBUG = " << (build_type == "debug" ? "true" : "false") << ";\n";
     if (!app_id.empty()) {
         ss << "  public static final String APPLICATION_ID = \"" << app_id << "\";\n";
     }
-    ss << "  public static final String BUILD_TYPE = \"" << variant << "\";\n";
+    ss << "  public static final String BUILD_TYPE = \"" << build_type << "\";\n";
+    if (!flavor.empty()) {
+        ss << "  public static final String FLAVOR = \"" << flavor << "\";\n";
+    }
     if (!version_code.empty()) {
         ss << "  public static final int VERSION_CODE = " << version_code << ";\n";
     }

@@ -83,16 +83,21 @@ struct LoadedModule {
     std::string kmp_jvm_target_name;              // e.g. "desktop" for jvm("desktop"), else "jvm"
     std::string moko_res_pkg;                     // from multiplatformResources { resourcesPackage = ... }
     std::string moko_res_class;                   // from multiplatformResources { resourcesClassName = ... }
+    std::vector<std::string> res_values;          // "type|name|value" from defaultConfig / active flavor / buildTypes
+    std::vector<std::string> product_flavors;     // declared productFlavors in order
+    std::string active_flavor;                    // selected flavor (from --variant or first declared flavor)
+    std::map<std::string, std::vector<std::string>> flavor_res_values;
+    std::map<std::string, std::vector<std::string>> flavor_build_config_fields;
+    std::map<std::string, std::vector<std::string>> flavor_source_dirs;
     bool build_config_enabled = false;
     bool view_binding_enabled = false;
+    bool generate_locale_config = false;
 
     bool has_plugin(const std::string& id_substr) const {
         std::string needle = id_substr;
         for (char& c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         for (const auto& p : plugins) {
-            std::string pl = p;
-            for (char& c : pl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (pl.find(needle) != std::string::npos) return true;
+            if (p.find(needle) != std::string::npos) return true;
         }
         return false;
     }
@@ -565,8 +570,56 @@ inline void parse_repos_block(const std::string& body, std::vector<MavenRepo>& r
     }
 }
 
-inline void parse_plugins_block(const std::string& body, std::vector<std::string>& out_plugins) {
-    auto add_pl = [&](const std::string& id) {
+inline std::string pl_to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+inline std::string resolve_catalog_plugin_id(
+    const std::string& alias_expr,
+    const std::map<std::string, VersionCatalog>& catalogs
+) {
+    size_t p_idx = alias_expr.find(".plugins.");
+    if (p_idx == std::string::npos) return "";
+    std::string cat_name = pl_trim(alias_expr.substr(0, p_idx));
+    auto cit = catalogs.find(cat_name);
+    if (cit == catalogs.end()) return "";
+    std::string rest = pl_trim(alias_expr.substr(p_idx + 9));
+    // 1. Direct normalized match
+    std::string norm = normalize_catalog_alias(rest);
+    auto pit = cit->second.plugins.find(norm);
+    if (pit != cit->second.plugins.end()) return pl_to_lower(pit->second.id);
+    // 2. camelCase-to-dot match (Gradle turns TOML `about-libraries` into Kotlin `aboutLibraries`)
+    std::string dotted;
+    for (size_t i = 0; i < rest.size(); ++i) {
+        char c = rest[i];
+        if (i > 0 && std::isupper(static_cast<unsigned char>(c)) && rest[i - 1] != '.') {
+            dotted.push_back('.');
+        }
+        dotted.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    pit = cit->second.plugins.find(normalize_catalog_alias(dotted));
+    if (pit != cit->second.plugins.end()) return pl_to_lower(pit->second.id);
+    // 3. Dot-stripped case-insensitive fallback
+    auto strip_sep = [](const std::string& s) {
+        std::string r;
+        for (char c : s) if (c != '.' && c != '-' && c != '_') r.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        return r;
+    };
+    std::string target_flat = strip_sep(rest);
+    for (const auto& [k, v] : cit->second.plugins) {
+        if (strip_sep(k) == target_flat) return pl_to_lower(v.id);
+    }
+    return "";
+}
+
+inline void parse_plugins_block(
+    const std::string& body,
+    const std::map<std::string, VersionCatalog>& catalogs,
+    std::vector<std::string>& out_plugins
+) {
+    auto add_pl = [&](const std::string& raw_id) {
+        std::string id = pl_to_lower(pl_trim(raw_id));
         if (!id.empty() && std::find(out_plugins.begin(), out_plugins.end(), id) == out_plugins.end()) {
             out_plugins.push_back(id);
         }
@@ -579,7 +632,7 @@ inline void parse_plugins_block(const std::string& body, std::vector<std::string
         auto qs = extract_quoted_strings(arg);
         if (!qs.empty()) add_pl("org.jetbrains.kotlin." + qs[0]);
     }
-    // Also handle catalog aliases: alias(libs.plugins.foo.bar)
+    // Resolve catalog aliases: alias(libs.plugins.foo.bar) -> canonical plugin ID + normalized alias
     std::istringstream iss(body);
     std::string line;
     while (std::getline(iss, line)) {
@@ -587,7 +640,10 @@ inline void parse_plugins_block(const std::string& body, std::vector<std::string
         if (t.rfind("alias(", 0) == 0) {
             size_t end = find_matching_delim(t, 5, '(', ')');
             if (end != std::string::npos) {
-                add_pl("alias:" + pl_trim(t.substr(6, end - 6)));
+                std::string expr = pl_trim(t.substr(6, end - 6));
+                std::string canonical = resolve_catalog_plugin_id(expr, catalogs);
+                if (!canonical.empty()) add_pl(canonical);
+                add_pl("alias:" + expr);
             }
         }
     }
@@ -1145,7 +1201,7 @@ inline void parse_build_script_into_module(
 
     // 1. plugins { ... }
     for (const auto& blk : extract_blocks(src, "plugins")) {
-        parse_plugins_block(blk, mod.plugins);
+        parse_plugins_block(blk, catalogs, mod.plugins);
     }
     // Detect custom KMP jvm target name: e.g. `jvm("desktop")`
     for (const auto& jarg : extract_call_args(src, "jvm")) {
@@ -1193,6 +1249,15 @@ inline void parse_build_script_into_module(
                     mod.build_config_fields.push_back(qs[0] + "|" + qs[1] + "|" + def_val);
                 }
             }
+            for (const auto& rv : extract_call_args(dc, "resValue")) {
+                auto qs = extract_quoted_strings(rv);
+                if (qs.size() >= 3) {
+                    mod.res_values.push_back(qs[0] + "|" + qs[1] + "|" + qs[2]);
+                } else if (qs.size() == 2) {
+                    std::string def_val = (qs[0] == "bool") ? "false" : (qs[0] == "integer") ? "0" : "";
+                    mod.res_values.push_back(qs[0] + "|" + qs[1] + "|" + def_val);
+                }
+            }
         }
         for (const auto& bt : extract_blocks(ablk, "buildTypes")) {
             for (const auto& dbg : extract_blocks(bt, "debug")) {
@@ -1205,6 +1270,69 @@ inline void parse_build_script_into_module(
                         mod.build_config_fields.push_back(qs[0] + "|" + qs[1] + "|" + def_val);
                     }
                 }
+                for (const auto& rv : extract_call_args(dbg, "resValue")) {
+                    auto qs = extract_quoted_strings(rv);
+                    if (qs.size() >= 3) {
+                        mod.res_values.push_back(qs[0] + "|" + qs[1] + "|" + qs[2]);
+                    } else if (qs.size() == 2) {
+                        std::string def_val = (qs[0] == "bool") ? "false" : (qs[0] == "integer") ? "0" : "";
+                        mod.res_values.push_back(qs[0] + "|" + qs[1] + "|" + def_val);
+                    }
+                }
+            }
+        }
+        // Parse productFlavors { create("name") { ... } / named("name") { ... } / register("name") { ... } }
+        for (const auto& pf_blk : extract_blocks(ablk, "productFlavors")) {
+            for (const char* kw : {"create", "register", "named"}) {
+                std::string call_pat = std::string(kw) + "(";
+                size_t p = 0;
+                while ((p = pf_blk.find(call_pat, p)) != std::string::npos) {
+                    bool lok = (p == 0) || (!std::isalnum(static_cast<unsigned char>(pf_blk[p - 1])) && pf_blk[p - 1] != '_');
+                    if (!lok) { p += call_pat.size(); continue; }
+                    size_t lp = p + std::string(kw).size();
+                    size_t rp = find_matching_delim(pf_blk, lp, '(', ')');
+                    if (rp == std::string::npos) break;
+                    auto nqs = extract_quoted_strings(pf_blk.substr(lp + 1, rp - lp - 1));
+                    size_t lb = rp + 1;
+                    while (lb < pf_blk.size() && std::isspace(static_cast<unsigned char>(pf_blk[lb]))) ++lb;
+                    if (!nqs.empty() && lb < pf_blk.size() && pf_blk[lb] == '{') {
+                        size_t rb = find_matching_delim(pf_blk, lb, '{', '}');
+                        if (rb != std::string::npos) {
+                            std::string fname = nqs[0];
+                            if (std::find(mod.product_flavors.begin(), mod.product_flavors.end(), fname) == mod.product_flavors.end()) {
+                                mod.product_flavors.push_back(fname);
+                            }
+                            std::string fbody = pf_blk.substr(lb + 1, rb - lb - 1);
+                            for (const auto& bcf : extract_call_args(fbody, "buildConfigField")) {
+                                auto qs = extract_quoted_strings(bcf);
+                                if (qs.size() >= 3) {
+                                    mod.flavor_build_config_fields[fname].push_back(qs[0] + "|" + qs[1] + "|" + qs[2]);
+                                } else if (qs.size() == 2) {
+                                    std::string def_val = (qs[0] == "boolean") ? "false" : (qs[0] == "int" || qs[0] == "long") ? "0" : "\"\"";
+                                    mod.flavor_build_config_fields[fname].push_back(qs[0] + "|" + qs[1] + "|" + def_val);
+                                }
+                            }
+                            for (const auto& rv : extract_call_args(fbody, "resValue")) {
+                                auto qs = extract_quoted_strings(rv);
+                                if (qs.size() >= 3) {
+                                    mod.flavor_res_values[fname].push_back(qs[0] + "|" + qs[1] + "|" + qs[2]);
+                                } else if (qs.size() == 2) {
+                                    std::string def_val = (qs[0] == "bool") ? "false" : (qs[0] == "integer") ? "0" : "";
+                                    mod.flavor_res_values[fname].push_back(qs[0] + "|" + qs[1] + "|" + def_val);
+                                }
+                            }
+                            p = rb + 1;
+                            continue;
+                        }
+                    }
+                    p = rp + 1;
+                }
+            }
+        }
+        // Parse AGP androidComponents { onVariants { ... } } programmatic resValues & BuildConfigField entries
+        for (const auto& ar : extract_blocks(ablk, "androidResources")) {
+            if (ar.find("generateLocaleConfig") != std::string::npos && ar.find("true") != std::string::npos) {
+                mod.generate_locale_config = true;
             }
         }
         for (const auto& bf : extract_blocks(ablk, "buildFeatures")) {
@@ -1232,6 +1360,35 @@ inline void parse_build_script_into_module(
             }
         }
     }
+    // 2b. androidComponents { onVariants { ... } } programmatic BuildConfigField & makeResValueKey
+    for (const auto& ac_blk : extract_blocks(src, "androidComponents")) {
+        for (const auto& rvk : extract_call_args(ac_blk, "makeResValueKey", true)) {
+            auto qs = extract_quoted_strings(rvk);
+            if (qs.size() >= 2) {
+                std::string def_val = (qs[0] == "bool") ? "false" : (qs[0] == "integer") ? "0" : "";
+                mod.res_values.push_back(qs[0] + "|" + qs[1] + "|" + def_val);
+            }
+        }
+        // Match `"KEY" to BuildConfigField("type", ...)`
+        size_t p = 0;
+        while ((p = ac_blk.find("BuildConfigField(", p)) != std::string::npos) {
+            size_t lp = p + 16;
+            size_t rp = find_matching_delim(ac_blk, lp, '(', ')');
+            if (rp == std::string::npos) break;
+            auto bqs = extract_quoted_strings(ac_blk.substr(lp + 1, rp - lp - 1));
+            // Look backwards on the same line for `"KEY" to ` or `put("KEY", `
+            size_t ls = ac_blk.rfind('\n', p);
+            std::string prefix = ac_blk.substr(ls == std::string::npos ? 0 : ls + 1, p - (ls == std::string::npos ? 0 : ls + 1));
+            auto kqs = extract_quoted_strings(prefix);
+            if (!bqs.empty() && !kqs.empty()) {
+                std::string ftype = bqs[0];
+                std::string fname = kqs.back();
+                std::string def_val = (ftype == "boolean") ? "false" : (ftype == "int" || ftype == "long") ? "0" : "\"\"";
+                mod.build_config_fields.push_back(ftype + "|" + fname + "|" + def_val);
+            }
+            p = rp + 1;
+        }
+    }
     // 3. application { mainClass = ... } & compose.desktop { application { mainClass = ... } }
     for (const auto& blk : extract_blocks(src, "application")) {
         if (mod.main_class.empty()) mod.main_class = find_string_assign(blk, "mainClass");
@@ -1255,6 +1412,18 @@ inline void parse_build_script_into_module(
             for (const auto& q : extract_quoted_strings(add_arg)) {
                 if (!q.empty() && q[0] == '-') mod.free_compiler_args.push_back(q);
             }
+        }
+        // Kotlin 2.0+ `optIn.add("...")` / `optIn.addAll("...", ...)`
+        size_t op = 0;
+        while ((op = blk.find("optIn.", op)) != std::string::npos) {
+            size_t lp = blk.find('(', op + 6);
+            if (lp == std::string::npos) break;
+            size_t rp = find_matching_delim(blk, lp, '(', ')');
+            if (rp == std::string::npos) break;
+            for (const auto& q : extract_quoted_strings(blk.substr(lp + 1, rp - lp - 1))) {
+                if (!q.empty()) mod.free_compiler_args.push_back("-opt-in=" + q);
+            }
+            op = rp + 1;
         }
     }
     for (const auto& blk : extract_blocks(src, "kotlinOptions")) {
@@ -1285,6 +1454,41 @@ inline void parse_build_script_into_module(
                 parse_kotlin_source_block(ssblk.substr(lb + 1, rb - lb - 1), is_common, root_dir, mod.dir, path_vars, list_vars, mod);
             }
             gp = rb + 1;
+        }
+        // Flavor-scoped sourceSets: `named("github") { kotlin.directories.add("src/shared/java") }`
+        for (const char* nkw : {"named", "getByName", "create"}) {
+            std::string npat = std::string(nkw) + "(";
+            size_t np = 0;
+            while ((np = ssblk.find(npat, np)) != std::string::npos) {
+                bool lok = (np == 0) || (!std::isalnum(static_cast<unsigned char>(ssblk[np - 1])) && ssblk[np - 1] != '_');
+                if (!lok) { np += npat.size(); continue; }
+                size_t lp = np + std::string(nkw).size();
+                size_t rp = find_matching_delim(ssblk, lp, '(', ')');
+                if (rp == std::string::npos) break;
+                auto nqs = extract_quoted_strings(ssblk.substr(lp + 1, rp - lp - 1));
+                size_t lb = rp + 1;
+                while (lb < ssblk.size() && std::isspace(static_cast<unsigned char>(ssblk[lb]))) ++lb;
+                if (!nqs.empty() && lb < ssblk.size() && ssblk[lb] == '{') {
+                    size_t rb = find_matching_delim(ssblk, lb, '{', '}');
+                    if (rb != std::string::npos) {
+                        std::string ssname = nqs[0];
+                        std::string ssbody = ssblk.substr(lb + 1, rb - lb - 1);
+                        for (const char* dkw : {"add", "srcDir"}) {
+                            for (const auto& darg : extract_call_args(ssbody, dkw, true)) {
+                                for (const auto& dq : extract_quoted_strings(darg)) {
+                                    if (!dq.empty()) {
+                                        fs::path dp = fs::path(dq).is_absolute() ? fs::path(dq) : (mod.dir / dq);
+                                        mod.flavor_source_dirs[ssname].push_back(dp.string());
+                                    }
+                                }
+                            }
+                        }
+                        np = rb + 1;
+                        continue;
+                    }
+                }
+                np = rp + 1;
+            }
         }
     }
     // 6. dependencies { ... } (includes top-level and sourceSets.*.dependencies blocks)
@@ -1343,9 +1547,54 @@ inline void discover_module_conventions(LoadedModule& mod) {
     }
 }
 
+inline void select_active_variant(LoadedModule& mod, const std::string& requested_variant) {
+    if (mod.product_flavors.empty()) return;
+    std::string req_lo = pl_to_lower(requested_variant);
+    std::string chosen;
+    for (const auto& f : mod.product_flavors) {
+        std::string fl = pl_to_lower(f);
+        if (!fl.empty() && req_lo.rfind(fl, 0) == 0) {
+            chosen = f;
+            break;
+        }
+    }
+    if (chosen.empty()) chosen = mod.product_flavors.front();
+    mod.active_flavor = chosen;
+
+    if (auto it = mod.flavor_res_values.find(chosen); it != mod.flavor_res_values.end()) {
+        mod.res_values.insert(mod.res_values.end(), it->second.begin(), it->second.end());
+    }
+    if (auto it = mod.flavor_build_config_fields.find(chosen); it != mod.flavor_build_config_fields.end()) {
+        mod.build_config_fields.insert(mod.build_config_fields.end(), it->second.begin(), it->second.end());
+    }
+    auto add_dir = [](std::vector<std::string>& dst, const fs::path& p) {
+        std::error_code ec;
+        if (fs::is_directory(p, ec)) {
+            fs::path norm = p;
+            norm.make_preferred();
+            std::string s = norm.string();
+            if (std::find(dst.begin(), dst.end(), s) == dst.end()) dst.push_back(s);
+        }
+    };
+    if (auto it = mod.flavor_source_dirs.find(chosen); it != mod.flavor_source_dirs.end()) {
+        for (const auto& sd : it->second) add_dir(mod.source_dirs, fs::path(sd));
+    }
+    std::string bt = (req_lo.find("release") != std::string::npos) ? "Release" : "Debug";
+    for (const auto& sub : {
+             "src/" + chosen + "/kotlin", "src/" + chosen + "/java",
+             "src/" + chosen + bt + "/kotlin", "src/" + chosen + bt + "/java"
+         }) {
+        add_dir(mod.source_dirs, mod.dir / sub);
+    }
+    add_dir(mod.res_dirs, mod.dir / ("src/" + chosen + "/res"));
+    add_dir(mod.res_dirs, mod.dir / ("src/" + chosen + bt + "/res"));
+    add_dir(mod.assets_dirs, mod.dir / ("src/" + chosen + "/assets"));
+}
+
 inline LoadedProject load_gradle_project(
     const fs::path& root_dir,
-    const std::vector<std::string>& cli_props = {}
+    const std::vector<std::string>& cli_props = {},
+    const std::string& requested_variant = "debug"
 ) {
     LoadedProject proj;
     proj.root_dir = fs::absolute(root_dir);
@@ -1509,7 +1758,7 @@ inline LoadedProject load_gradle_project(
                 std::string fn = e.path().filename().string();
                 const std::string suf = ".gradle.kts";
                 if (fn.size() > suf.size() && fn.compare(fn.size() - suf.size(), suf.size(), suf) == 0) {
-                    std::string id = fn.substr(0, fn.size() - suf.size());
+                    std::string id = pl_to_lower(fn.substr(0, fn.size() - suf.size()));
                     convention_scripts[id] = pl_read_file(e.path());
                     proj.input_files.push_back(e.path());
                 } else if (fn.size() > 3 && fn.compare(fn.size() - 3, 3, ".kt") == 0) {
@@ -1580,6 +1829,7 @@ inline LoadedProject load_gradle_project(
             }
         }
         discover_module_conventions(mod);
+        select_active_variant(mod, requested_variant);
         proj.modules[mp] = std::move(mod);
     }
 

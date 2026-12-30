@@ -417,10 +417,11 @@ public final class CodegenRunner {
                 String className = toCamelCase(layoutName, true) + "Binding";
                 String rootType = null;
                 boolean isMerge = false;
+                boolean anyIncluded = false;
                 // idCamel -> Java view type
                 LinkedHashMap<String, String> fields = new LinkedHashMap<>();
-                // idCamel -> raw id name (snake_case)
-                LinkedHashMap<String, String> rawIds = new LinkedHashMap<>();
+                // idCamel -> Java R.id expression ("R.id.foo" or "android.R.id.empty")
+                LinkedHashMap<String, String> idRefs = new LinkedHashMap<>();
                 // idCamel names that belong to the root element itself
                 HashSet<String> rootFieldIds = new HashSet<>();
 
@@ -428,6 +429,8 @@ public final class CodegenRunner {
                     Document doc = dbf.newDocumentBuilder().parse(xmlFile.toFile());
                     Element root = doc.getDocumentElement();
                     if (root == null) continue;
+                    if ("true".equalsIgnoreCase(getToolsAttr(root, "viewBindingIgnore"))) continue;
+                    anyIncluded = true;
                     String rTag = root.getTagName();
                     if ("layout".equals(rTag)) {
                         // DataBinding wrapper: find first child element that isn't <data>
@@ -448,8 +451,9 @@ public final class CodegenRunner {
                         if (rootType == null) rootType = rt;
                         else if (!rootType.equals(rt)) rootType = "android.view.View";
                     }
-                    collectViewBindingFields(root, pkg, fields, rawIds, rootFieldIds, !isMerge);
+                    collectViewBindingFields(root, pkg, fields, idRefs, rootFieldIds, !isMerge);
                 }
+                if (!anyIncluded) continue;
                 if (rootType == null) rootType = "android.view.View";
 
                 StringBuilder sb = new StringBuilder(2048);
@@ -498,16 +502,16 @@ public final class CodegenRunner {
                 for (var fe : fields.entrySet()) {
                     String fname = fe.getKey();
                     String ftype = fe.getValue();
-                    String rid = rawIds.get(fname);
+                    String idRef = idRefs.get(fname);
                     if (rootFieldIds.contains(fname)) {
                         sb.append("    ").append(ftype).append(" ").append(fname)
                           .append(" = (").append(ftype).append(") rootView;\n");
                     } else if (ftype.endsWith("Binding")) {
-                        sb.append("    View v_").append(fname).append(" = rootView.findViewById(R.id.").append(rid).append(");\n")
+                        sb.append("    View v_").append(fname).append(" = rootView.findViewById(").append(idRef).append(");\n")
                           .append("    ").append(ftype).append(" ").append(fname).append(" = ").append(ftype).append(".bind(v_").append(fname).append(");\n");
                     } else {
                         sb.append("    ").append(ftype).append(" ").append(fname)
-                          .append(" = (").append(ftype).append(") rootView.findViewById(R.id.").append(rid).append(");\n");
+                          .append(" = (").append(ftype).append(") rootView.findViewById(").append(idRef).append(");\n");
                     }
                 }
                 sb.append("    return new ").append(className).append("((").append(rootType).append(") rootView");
@@ -525,24 +529,44 @@ public final class CodegenRunner {
         }
     }
 
+    private static String getToolsAttr(Element el, String localName) {
+        String direct = el.getAttribute("tools:" + localName);
+        if (direct != null && !direct.isEmpty()) return direct.trim();
+        NamedNodeMap attrs = el.getAttributes();
+        if (attrs != null) {
+            String suf = ":" + localName;
+            for (int i = 0; i < attrs.getLength(); i++) {
+                Node n = attrs.item(i);
+                String nn = n.getNodeName();
+                if (nn != null && nn.endsWith(suf)) {
+                    String v = n.getNodeValue();
+                    if (v != null && !v.isEmpty()) return v.trim();
+                }
+            }
+        }
+        return "";
+    }
+
     private static void collectViewBindingFields(
             Element el, String pkg,
             LinkedHashMap<String, String> fields,
-            LinkedHashMap<String, String> rawIds,
+            LinkedHashMap<String, String> idRefs,
             HashSet<String> rootFieldIds,
             boolean isRoot
     ) {
         String idAttr = el.getAttribute("android:id");
         if (idAttr != null && !idAttr.isEmpty()) {
-            String rawId = extractResourceIdName(idAttr);
-            if (rawId != null && !rawId.isEmpty()) {
+            String[] parsed = parseResourceId(idAttr);
+            if (parsed != null) {
+                String idExpr = parsed[0];
+                String rawId = parsed[1];
                 String camel = toCamelCase(rawId, false);
                 if (!camel.equals("rootView")) {
                     String vtype = resolveAndroidViewType(el.getTagName(), el, pkg);
                     String prev = fields.get(camel);
                     if (prev == null) fields.put(camel, vtype);
                     else if (!prev.equals(vtype)) fields.put(camel, "android.view.View");
-                    rawIds.put(camel, rawId);
+                    idRefs.put(camel, idExpr);
                     if (isRoot) rootFieldIds.add(camel);
                 }
             }
@@ -550,19 +574,39 @@ public final class CodegenRunner {
         NodeList children = el.getChildNodes();
         for (int i = 0; i < children.getLength(); i++) {
             if (children.item(i) instanceof Element ce) {
-                collectViewBindingFields(ce, pkg, fields, rawIds, rootFieldIds, false);
+                collectViewBindingFields(ce, pkg, fields, idRefs, rootFieldIds, false);
             }
         }
     }
 
-    private static String extractResourceIdName(String attr) {
-        int slash = attr.indexOf('/');
-        if (slash < 0 || slash + 1 >= attr.length()) return null;
-        if (!attr.startsWith("@+id/") && !attr.startsWith("@id/")) return null;
-        return attr.substring(slash + 1).trim();
+    /** Returns { "R.id.<name>" or "android.R.id.<name>", "<name>" }, or null if not an id reference. */
+    private static String[] parseResourceId(String attr) {
+        if (attr == null) return null;
+        String t = attr.trim();
+        String name;
+        String prefix;
+        if (t.startsWith("@+id/") || t.startsWith("@id/")) {
+            int slash = t.indexOf('/');
+            name = t.substring(slash + 1).trim();
+            prefix = "R.id.";
+        } else if (t.startsWith("@android:id/") || t.startsWith("@+android:id/")) {
+            int slash = t.indexOf('/');
+            name = t.substring(slash + 1).trim();
+            prefix = "android.R.id.";
+        } else {
+            return null;
+        }
+        if (name.isEmpty()) return null;
+        return new String[]{ prefix + name, name };
     }
 
     private static String resolveAndroidViewType(String tag, Element el, String pkg) {
+        if (el != null) {
+            String overrideType = getToolsAttr(el, "viewBindingType");
+            if (!overrideType.isEmpty()) {
+                return resolveViewTagName(overrideType);
+            }
+        }
         if (tag == null || tag.isEmpty()) return "android.view.View";
         if (tag.equals("include")) {
             String layout = el.getAttribute("layout");
@@ -578,6 +622,11 @@ public final class CodegenRunner {
         if (tag.equals("fragment") || tag.equals("merge") || tag.equals("requestFocus") || tag.equals("tag")) {
             return "android.view.View";
         }
+        return resolveViewTagName(tag);
+    }
+
+    private static String resolveViewTagName(String tag) {
+        if (tag == null || tag.isEmpty()) return "android.view.View";
         if (tag.indexOf('.') >= 0) return tag.replace('$', '.');
         if (tag.equals("View") || tag.equals("ViewStub") || tag.equals("SurfaceView") || tag.equals("TextureView")) {
             return "android.view." + tag;

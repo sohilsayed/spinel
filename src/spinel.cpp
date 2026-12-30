@@ -16,6 +16,7 @@ static constexpr const char* CP_SEP = ":";
 #include "doctor.hpp"
 #include "hash.hpp"
 #include "json.hpp"
+#include "plugin_codegen.hpp"
 #include "process.hpp"
 #include "project_loader.hpp"
 #include "tasks.hpp"
@@ -254,40 +255,73 @@ static std::vector<std::string> discover_bta_jars(const std::string& bta_dir, co
         return jars;
     }
 
+    auto has_complete_bta = [](const fs::path& korg, const std::string& v) -> bool {
+        if (v.empty()) return false;
+        return !find_first_jar_in(korg / "kotlin-build-tools-api" / v).empty() &&
+               !find_first_jar_in(korg / "kotlin-build-tools-impl" / v).empty() &&
+               !find_first_jar_in(korg / "kotlin-compiler-embeddable" / v).empty();
+    };
+    auto pick_best_bta_ver = [&](const fs::path& korg, const fs::path& api_dir) -> std::string {
+        if (!requested_ver.empty() && has_complete_bta(korg, requested_ver) &&
+            !find_first_jar_in(korg / "kotlin-build-tools-cri-impl" / requested_ver).empty()) {
+            return requested_ver;
+        }
+        std::vector<std::string> complete_v2;
+        std::vector<std::string> complete_any;
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(api_dir, ec)) {
+            if (ec || !e.is_directory(ec)) continue;
+            std::string v = e.path().filename().string();
+            if (!has_complete_bta(korg, v)) continue;
+            complete_any.push_back(v);
+            if (!find_first_jar_in(korg / "kotlin-build-tools-cri-impl" / v).empty()) {
+                complete_v2.push_back(v);
+            }
+        }
+        auto& pool = !complete_v2.empty() ? complete_v2 : complete_any;
+        if (pool.empty()) return "";
+        // Prefer the complete BTA version with the most locally cached compiler plugins, breaking ties by newest version.
+        std::string best;
+        int best_plugins = -1;
+        for (const auto& v : pool) {
+            int pcount = 0;
+            for (const auto& spec : spinel::kotlin_plugin_registry()) {
+                if (!find_first_jar_in(korg / spec.compiler_artifact / v).empty()) pcount++;
+            }
+            if (pcount > best_plugins || (pcount == best_plugins && v > best)) {
+                best_plugins = pcount;
+                best = v;
+            }
+        }
+        return best;
+    };
+
+    const std::vector<std::string> artifacts = {
+        "kotlin-build-tools-api",
+        "kotlin-build-tools-impl",
+        "kotlin-build-tools-cri-impl",
+        "kotlin-compiler-embeddable",
+        "kotlin-compiler-runner",
+        "kotlin-tooling-core",
+        "kotlin-stdlib",
+        "kotlin-reflect",
+        "kotlin-daemon-embeddable",
+        "kotlin-script-runtime"
+    };
+
     for (const auto& gh : gradle_home_candidates()) {
         fs::path files21 = gh / "caches" / "modules-2" / "files-2.1";
         fs::path korg = files21 / "org.jetbrains.kotlin";
         fs::path api_dir = korg / "kotlin-build-tools-api";
         if (!fs::is_directory(api_dir)) continue;
 
-        std::string ver = requested_ver;
-        if (ver.empty()) {
-            std::vector<std::string> vers;
-            for (const auto& e : fs::directory_iterator(api_dir)) {
-                if (e.is_directory()) vers.push_back(e.path().filename().string());
-            }
-            if (vers.empty()) continue;
-            std::sort(vers.begin(), vers.end());
-            ver = vers.back();
-        }
+        std::string ver = pick_best_bta_ver(korg, api_dir);
+        if (ver.empty()) continue;
 
-        const std::vector<std::string> artifacts = {
-            "kotlin-build-tools-api",
-            "kotlin-build-tools-impl",
-            "kotlin-build-tools-cri-impl",
-            "kotlin-compiler-embeddable",
-            "kotlin-compiler-runner",
-            "kotlin-tooling-core",
-            "kotlin-stdlib",
-            "kotlin-reflect",
-            "kotlin-daemon-embeddable",
-            "kotlin-script-runtime"
-        };
         for (const auto& art : artifacts) {
             fs::path j = find_first_jar_in(korg / art / ver);
             if (!j.empty()) jars.push_back(j.string());
         }
-        // Also pick latest kotlinx-coroutines-core-jvm and org.jetbrains:annotations if available
         auto add_latest = [&](const fs::path& group_art_dir) {
             if (!fs::is_directory(group_art_dir)) return;
             std::vector<std::string> cvers;
@@ -302,7 +336,7 @@ static std::vector<std::string> discover_bta_jars(const std::string& bta_dir, co
         };
         add_latest(files21 / "org.jetbrains.kotlinx" / "kotlinx-coroutines-core-jvm");
         add_latest(files21 / "org.jetbrains" / "annotations");
-        if (!jars.empty()) return jars;
+        return jars;
     }
     // Also check Spinel's own clean Maven cache ($SPINEL_HOME/caches/modules-2/org/jetbrains/kotlin/...)
     {
@@ -310,20 +344,8 @@ static std::vector<std::string> discover_bta_jars(const std::string& bta_dir, co
         fs::path korg = s_m2 / "org" / "jetbrains" / "kotlin";
         fs::path api_dir = korg / "kotlin-build-tools-api";
         if (fs::is_directory(api_dir)) {
-            std::string ver = requested_ver;
-            if (ver.empty()) {
-                std::vector<std::string> vers;
-                for (const auto& e : fs::directory_iterator(api_dir)) {
-                    if (e.is_directory()) vers.push_back(e.path().filename().string());
-                }
-                if (!vers.empty()) { std::sort(vers.begin(), vers.end()); ver = vers.back(); }
-            }
+            std::string ver = pick_best_bta_ver(korg, api_dir);
             if (!ver.empty()) {
-                const std::vector<std::string> artifacts = {
-                    "kotlin-build-tools-api", "kotlin-build-tools-impl", "kotlin-build-tools-cri-impl",
-                    "kotlin-compiler-embeddable", "kotlin-compiler-runner", "kotlin-tooling-core",
-                    "kotlin-stdlib", "kotlin-reflect", "kotlin-daemon-embeddable", "kotlin-script-runtime"
-                };
                 for (const auto& art : artifacts) {
                     fs::path j = find_first_jar_in(korg / art / ver);
                     if (!j.empty()) jars.push_back(j.string());
@@ -447,6 +469,13 @@ static bool task_outputs_present(const std::vector<std::string>& outputs, std::s
     return true;
 }
 
+static std::string parse_ping_kotlin_version(const std::string& header_line) {
+    size_t kp = header_line.find("KOTLIN=");
+    if (kp == std::string::npos) return "";
+    size_t ke = header_line.find(' ', kp + 7);
+    return header_line.substr(kp + 7, ke == std::string::npos ? std::string::npos : ke - (kp + 7));
+}
+
 static bool ensure_worker_running(
     int port,
     bool allow_autostart,
@@ -455,10 +484,14 @@ static bool ensure_worker_running(
     const std::string& bta_dir,
     const std::string& kotlin_version,
     const std::string& build_tools_dir,
-    bool verbose = false
+    bool verbose = false,
+    std::string* out_worker_kotlin_ver = nullptr
 ) {
     RpcResult ping = worker_rpc(port, "PING", {}, true);
-    if (ping.code == 0) return true;
+    if (ping.code == 0) {
+        if (out_worker_kotlin_ver) *out_worker_kotlin_ver = parse_ping_kotlin_version(ping.header_line);
+        return true;
+    }
     if (!allow_autostart) {
         std::cerr << "[spinel] SpinelWorker not reachable on 127.0.0.1:" << port
                   << " (and --no-autostart was specified).\n";
@@ -520,15 +553,11 @@ static bool ensure_worker_running(
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         RpcResult p = worker_rpc(port, "PING", {}, true);
         if (p.code == 0) {
+            std::string kv = parse_ping_kotlin_version(p.header_line);
+            if (out_worker_kotlin_ver) *out_worker_kotlin_ver = kv;
             if (verbose) {
                 std::cout << "[spinel] SpinelWorker ready (" << p.header_line << ")\n";
             } else {
-                std::string kv;
-                size_t kp = p.header_line.find("KOTLIN=");
-                if (kp != std::string::npos) {
-                    size_t ke = p.header_line.find(' ', kp + 7);
-                    kv = p.header_line.substr(kp + 7, ke == std::string::npos ? std::string::npos : ke - (kp + 7));
-                }
                 std::cout << "[spinel] Worker ready" << (kv.empty() ? "" : (" (Kotlin " + kv + ")")) << "\n";
             }
             return true;
@@ -881,10 +910,32 @@ static std::string detect_latest_bta_version() {
 
 static std::string discover_kotlin_plugin_jar(const std::string& artifact_name, const std::string& kotlin_ver) {
     if (kotlin_ver.empty()) return "";
+    // 1. Reuse existing Gradle cache (read-only)
     for (const auto& gh : gradle_home_candidates()) {
         fs::path p = gh / "caches" / "modules-2" / "files-2.1" / "org.jetbrains.kotlin" / artifact_name / kotlin_ver;
         fs::path j = find_first_jar_in(p);
         if (!j.empty()) return j.string();
+    }
+    // 2. Reuse Spinel's clean Maven cache
+    {
+        fs::path s_jar = default_cache_root() / "caches" / "modules-2" / "org" / "jetbrains" / "kotlin"
+                       / artifact_name / kotlin_ver / (artifact_name + "-" + kotlin_ver + ".jar");
+        std::error_code ec;
+        if (fs::is_regular_file(s_jar, ec)) return s_jar.string();
+    }
+    // 3. Reuse ~/.m2/repository
+    {
+#ifdef _WIN32
+        std::string home = env_or_empty("USERPROFILE");
+#else
+        std::string home = env_or_empty("HOME");
+#endif
+        if (!home.empty()) {
+            fs::path m2_jar = fs::path(home) / ".m2" / "repository" / "org" / "jetbrains" / "kotlin"
+                            / artifact_name / kotlin_ver / (artifact_name + "-" + kotlin_ver + ".jar");
+            std::error_code ec;
+            if (fs::is_regular_file(m2_jar, ec)) return m2_jar.string();
+        }
     }
     return "";
 }
@@ -1311,7 +1362,7 @@ int main(int argc, char** argv) {
 
     {
         auto t_load0 = std::chrono::steady_clock::now();
-        native_proj = spinel::load_gradle_project(proj_root, extra_gradle_props);
+        native_proj = spinel::load_gradle_project(proj_root, extra_gradle_props, variant);
         if (kotlin_version.empty() && !native_proj.kotlin_version.empty()) {
             kotlin_version = native_proj.kotlin_version;
         }
@@ -1414,7 +1465,7 @@ int main(int argc, char** argv) {
             }
 
             // Also generically pick up any already-generated .kt/.java sources under build/generated/
-            // (covers KSP, Kapt, Room, Hilt, SQLDelight, MOKO, Compose Resources, Protobuf, BuildConfig, AIDL — zero hardcodings!)
+            // strictly scoped to the active buildType + productFlavor (prevents debug/release & cross-flavor redeclarations).
             {
                 fs::path gen_root = lm.dir / "build" / "generated";
                 std::error_code ec;
@@ -1425,7 +1476,8 @@ int main(int argc, char** argv) {
                         if (it->is_directory(ec)) {
                             std::string fn = it->path().filename().string();
                             if (fn == "res" || fn == "assets" || fn == "resources" ||
-                                fn.find("Test") != std::string::npos || fn.find("Release") != std::string::npos) {
+                                (lm.view_binding_enabled && fn == "data_binding_base_class_source_out") ||
+                                !spinel::is_generated_dir_for_active_variant(fn, variant, lm.active_flavor, lm.product_flavors)) {
                                 it.disable_recursion_pending();
                             }
                             continue;
@@ -1441,7 +1493,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Synthesize Kotlin compiler args & plugin classpath
+            // Synthesize Kotlin compiler args (compiler plugin JARs are resolved dynamically against the active worker Kotlin version)
             std::string jt = !lm.jvm_target.empty() ? lm.jvm_target : jvm_target;
             m.args.push_back("-jvm-target");
             m.args.push_back(jt);
@@ -1455,21 +1507,6 @@ int main(int argc, char** argv) {
                                   : (!lm.kmp_jvm_target_name.empty() ? (lm.kmp_jvm_target_name + "Main") : "jvmMain");
                 m.args.push_back("-Xfragments=" + pfrag + ",commonMain");
                 m.args.push_back("-Xfragment-refines=" + pfrag + ":commonMain");
-            }
-            // Spinel owns Android R_CLASS generation natively; never scavenge stale Gradle compile_r_class_jar/R.jar.
-            if (!kotlin_version.empty()) {
-                if (lm.has_plugin("compose")) {
-                    std::string pj = discover_kotlin_plugin_jar("kotlin-compose-compiler-plugin-embeddable", kotlin_version);
-                    if (!pj.empty()) m.pluginClasspath.push_back(pj);
-                }
-                if (lm.has_plugin("serialization")) {
-                    std::string pj = discover_kotlin_plugin_jar("kotlin-serialization-compiler-plugin-embeddable", kotlin_version);
-                    if (!pj.empty()) m.pluginClasspath.push_back(pj);
-                }
-                if (lm.has_plugin("parcelize")) {
-                    std::string pj = discover_kotlin_plugin_jar("kotlin-parcelize-compiler", kotlin_version);
-                    if (!pj.empty()) m.pluginClasspath.push_back(pj);
-                }
             }
             if ((lm.is_android_app() || lm.is_android_lib() || !lm.namespace_name.empty()) &&
                 !android_jar.empty() && fs::is_regular_file(android_jar)) {
@@ -1521,10 +1558,11 @@ int main(int argc, char** argv) {
     std::atomic<int> compiled_cnt{0}, skipped_cnt{0};
     std::mutex worker_mu, cp_mu, aar_mu, io_mu;
     bool worker_checked = false;
+    std::string worker_kotlin_version;
     auto require_worker = [&]() -> bool {
         std::lock_guard<std::mutex> lk(worker_mu);
         if (worker_checked) return true;
-        worker_checked = ensure_worker_running(port, !no_autostart, worker_xmx, idle_timeout_sec, bta_dir, kotlin_version, build_tools, verbose);
+        worker_checked = ensure_worker_running(port, !no_autostart, worker_xmx, idle_timeout_sec, bta_dir, kotlin_version, build_tools, verbose, &worker_kotlin_version);
         return worker_checked;
     };
 
@@ -1841,32 +1879,42 @@ int main(int argc, char** argv) {
         }
         if (!has_build_config && !m.ns.empty() && (!m.application_id.empty() || !m.build_config_fields.empty() ||
             (native_proj.modules.count(mp) && native_proj.modules.at(mp).build_config_enabled))) {
-            std::string bc = spinel::generate_build_config(m.ns, m.application_id, variant, m.version_code, m.version_name, m.build_config_fields, mod_out);
+            std::string active_flv = native_proj.modules.count(mp) ? native_proj.modules.at(mp).active_flavor : "";
+            std::string bc = spinel::generate_build_config(m.ns, m.application_id, variant, m.version_code, m.version_name, m.build_config_fields, mod_out, active_flv);
             if (!bc.empty()) eff_java_sources.push_back(bc);
         }
-        // Gradle-free in-process ViewBinding codegen
+        // Gradle-free in-process ViewBinding codegen (cached by layout XML stat digest -> 0 ms when layouts unchanged)
         if (native_proj.modules.count(mp)) {
             const auto& lm = native_proj.modules.at(mp);
             std::error_code ec;
             if (lm.view_binding_enabled && !lm.namespace_name.empty()) {
                 fs::path main_res = lm.dir / "src" / "main" / "res";
                 fs::path vb_out = mod_out / "gen-viewbinding";
-                if (fs::is_directory(main_res, ec) && require_worker()) {
-                    RpcResult vbr = worker_rpc(port, "CODEGEN", {
-                        "ENGINE=VIEW_BINDING",
-                        "PKG=" + lm.namespace_name,
-                        "IN_DIR=" + main_res.string(),
-                        "OUT_COMMON=" + vb_out.string()
-                    }, !verbose);
-                    if (vbr.code == 0 && fs::is_directory(vb_out, ec)) {
-                        for (const auto& e : fs::recursive_directory_iterator(vb_out, ec)) {
-                            if (!ec && e.is_regular_file(ec) && e.path().extension() == ".java") {
-                                eff_java_sources.push_back(e.path().string());
+                fs::path vb_sig_file = vb_out / ".vb.sig";
+                if (fs::is_directory(main_res, ec)) {
+                    std::string vb_sig = spinel::compute_codegen_inputs_sig(
+                        {main_res}, {}, {"vb-v2", lm.namespace_name}, "layout");
+                    std::vector<std::string> cached_vb;
+                    if (spinel::is_codegen_cache_fresh(vb_sig_file, vb_sig, vb_out, cached_vb)) {
+                        eff_java_sources.insert(eff_java_sources.end(), cached_vb.begin(), cached_vb.end());
+                    } else if (require_worker()) {
+                        RpcResult vbr = worker_rpc(port, "CODEGEN", {
+                            "ENGINE=VIEW_BINDING",
+                            "PKG=" + lm.namespace_name,
+                            "IN_DIR=" + main_res.string(),
+                            "OUT_COMMON=" + vb_out.string()
+                        }, !verbose);
+                        if (vbr.code == 0 && fs::is_directory(vb_out, ec)) {
+                            spinel::save_codegen_sig(vb_sig_file, vb_sig);
+                            for (const auto& e : fs::recursive_directory_iterator(vb_out, ec)) {
+                                if (!ec && e.is_regular_file(ec) && e.path().extension() == ".java") {
+                                    eff_java_sources.push_back(e.path().string());
+                                }
                             }
-                        }
-                        if (verbose) {
-                            std::lock_guard<std::mutex> lk(io_mu);
-                            std::cout << "  [codegen] " << mp << " " << vbr.header_line << "\n";
+                            if (verbose) {
+                                std::lock_guard<std::mutex> lk(io_mu);
+                                std::cout << "  [codegen] " << mp << " " << vbr.header_line << "\n";
+                            }
                         }
                     }
                 }
@@ -1931,6 +1979,8 @@ int main(int argc, char** argv) {
 
         // Auto-run incremental host CMake rebuild if configured build.ninja exists and C/C++ inputs are dirty
         run_dirty_host_cmake(fs::path(m.dir), proj_state_dir, verbose);
+
+        std::vector<std::string> eff_plugin_cp = m.pluginClasspath;
 
         // Resolve Maven/POM/.module deps for this module (+ transitive api deps from project_deps)
         if (native_proj.modules.count(mp)) {
@@ -2036,11 +2086,63 @@ int main(int argc, char** argv) {
                     typed_cp.add(mapped_rf, is_aar ? spinel::CpKind::ExternalAar : spinel::CpKind::ExternalLib, artifact_key(rf), true);
                 }
             }
-            // Ensure kotlin-stdlib is on classpath even when not explicitly listed
-            if (!kotlin_version.empty()) {
-                std::string stdlib = discover_kotlin_plugin_jar("kotlin-stdlib", kotlin_version);
-                if (!stdlib.empty()) {
-                    typed_cp.add(stdlib, spinel::CpKind::ExternalLib, "kotlin-stdlib", true);
+            // Resolve Kotlin compiler plugins + implicit plugin runtimes (e.g. parcelize -> kotlin-parcelize-runtime)
+            // Always match the running SpinelWorker's Kotlin compiler version first (ABI-safe + zero downloads when already cached).
+            if (require_worker()) {
+                std::string eff_kv = !worker_kotlin_version.empty() ? worker_kotlin_version
+                                   : (!kotlin_version.empty() ? kotlin_version : detect_latest_bta_version());
+                auto resolve_kotlin_artifact = [&](const std::string& art, const std::string& ver) -> std::string {
+                    std::string local = discover_kotlin_plugin_jar(art, ver);
+                    if (!local.empty()) return local;
+                    if (ver.empty()) return "";
+                    std::vector<std::string> kreq = {
+                        "SPINEL_HOME=" + default_cache_root().string(),
+                        "PLATFORM=jvm",
+                        "SCOPE=compile",
+                        "DEP=org.jetbrains.kotlin:" + art + ":" + ver
+                    };
+                    if (offline) kreq.push_back("OFFLINE=1");
+                    for (const auto& r : native_proj.repos) {
+                        if (!r.url.empty()) kreq.push_back("REPO=" + r.url);
+                    }
+                    RpcResult kr = worker_rpc(port, "RESOLVE_DEPS", kreq, true);
+                    if (kr.code == 0) {
+                        for (const auto& f : kr.files) {
+                            if (fs::path(f).filename().string().rfind(art + "-", 0) == 0) return f;
+                        }
+                        if (!kr.files.empty()) return kr.files.front();
+                    }
+                    return "";
+                };
+                if (!eff_kv.empty()) {
+                    for (const auto& spec : spinel::kotlin_plugin_registry()) {
+                        if (!lm.has_plugin(spec.plugin_substr)) continue;
+                        std::string pj = resolve_kotlin_artifact(spec.compiler_artifact, eff_kv);
+                        if (!pj.empty()) {
+                            eff_plugin_cp.push_back(pj);
+                        } else {
+                            std::lock_guard<std::mutex> lk(io_mu);
+                            std::cerr << "  [warn] " << mp << " missing Kotlin compiler plugin "
+                                      << spec.compiler_artifact << ":" << eff_kv << "\n";
+                        }
+                        if (spec.runtime_artifact != nullptr) {
+                            std::string rj = resolve_kotlin_artifact(spec.runtime_artifact, eff_kv);
+                            if (rj.empty() && !kotlin_version.empty() && kotlin_version != eff_kv) {
+                                rj = resolve_kotlin_artifact(spec.runtime_artifact, kotlin_version);
+                            }
+                            if (!rj.empty()) {
+                                typed_cp.add(rj, spinel::CpKind::ExternalLib, spec.runtime_artifact, true);
+                            }
+                        }
+                    }
+                    // Ensure kotlin-stdlib is on classpath even when not explicitly listed
+                    std::string stdlib = discover_kotlin_plugin_jar("kotlin-stdlib", kotlin_version);
+                    if (stdlib.empty() && eff_kv != kotlin_version) {
+                        stdlib = discover_kotlin_plugin_jar("kotlin-stdlib", eff_kv);
+                    }
+                    if (!stdlib.empty()) {
+                        typed_cp.add(stdlib, spinel::CpKind::ExternalLib, "kotlin-stdlib", true);
+                    }
                 }
             }
             final_cp = typed_cp.to_paths();
@@ -2049,93 +2151,40 @@ int main(int argc, char** argv) {
                 mod_final_cp[mp] = final_cp;
                 mod_typed_cp[mp] = typed_cp;
             }
-            // Compile-time non-final R.java (owned unconditionally by Spinel unless this module already registered OwnGeneratedR)
+            // Compile-time non-final R.java (owned unconditionally by Spinel, cached by res/ + AAR stat digest -> 0 ms when unchanged)
             if (!typed_cp.has_own_r(mp) && (lm.is_android_app() || lm.is_android_lib() || !lm.namespace_name.empty()) &&
-                !lm.namespace_name.empty() && require_worker()) {
+                !lm.namespace_name.empty()) {
                 std::error_code ec;
                 fs::path r_out = mod_out / "gen-r";
-                std::vector<std::string> r_req = {
-                    "ENGINE=R_CLASS",
-                    "PKG=" + lm.namespace_name,
-                    "OUT_COMMON=" + r_out.string()
+                fs::path r_sig_file = r_out / ".r.sig";
+                std::vector<fs::path> all_res_dirs;
+                std::set<std::string> seen_res_dirs;
+                auto add_res_dir = [&](const fs::path& p) {
+                    if (p.empty() || !fs::is_directory(p, ec)) return;
+                    std::string norm = spinel::normalize_path_cmp(p.string());
+                    if (seen_res_dirs.insert(norm).second) all_res_dirs.push_back(p);
                 };
-                for (const auto& rd : lm.res_dirs) {
-                    if (fs::is_directory(rd, ec)) r_req.push_back("ARG=RES_DIR=" + rd);
-                }
-                // Generically include any already-generated res dirs under build/generated/
+                for (const auto& rd : lm.res_dirs) add_res_dir(rd);
+                // Generically include active-variant already-generated res dirs under build/generated/
                 if (fs::is_directory(lm.dir / "build" / "generated", ec)) {
                     for (auto it = fs::recursive_directory_iterator(lm.dir / "build" / "generated", ec);
                          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-                        if (!ec && it->is_directory(ec) && it->path().filename() == "res") {
-                            r_req.push_back("ARG=RES_DIR=" + it->path().string());
-                            it.disable_recursion_pending();
-                        }
-                    }
-                }
-                // Generic Android 13+ localeConfig & AboutLibraries fallback res when Gradle hasn't generated them yet
-                if (lm.is_android_app()) {
-                    fs::path synth_res = mod_out / "gen-res";
-                    bool has_synth = false;
-                    if (lm.has_plugin("aboutlibraries")) {
-                        fs::path ab_json = synth_res / "raw" / "aboutlibraries.json";
-                        if (!fs::is_regular_file(ab_json, ec)) {
-                            fs::create_directories(ab_json.parent_path(), ec);
-                            std::ofstream ofs(ab_json);
-                            ofs << "{\"libraries\":[]}\n";
-                        }
-                        has_synth = true;
-                    }
-                    if (!lm.manifest_file.empty() && fs::is_regular_file(lm.manifest_file, ec)) {
-                        std::string mxml = spinel::pl_read_file(lm.manifest_file);
-                        if (mxml.find("@xml/locales_config") != std::string::npos) {
-                            fs::path lc_xml = synth_res / "xml" / "locales_config.xml";
-                            if (!fs::is_regular_file(lc_xml, ec)) {
-                                fs::create_directories(lc_xml.parent_path(), ec);
-                                std::set<std::string> locales = {"en"};
-                                // Scan res/values-* & dep MOKO res/values-* for real BCP-47 locale tags
-                                auto scan_locales = [&](const fs::path& rdir) {
-                                    if (!fs::is_directory(rdir, ec)) return;
-                                    for (const auto& e : fs::directory_iterator(rdir, ec)) {
-                                        if (ec || !e.is_directory(ec)) continue;
-                                        std::string dn = e.path().filename().string();
-                                        if (dn.rfind("values-", 0) == 0 && dn.size() > 7) {
-                                            std::string tag = dn.substr(7);
-                                            if (tag.rfind("b+", 0) == 0) {
-                                                tag = tag.substr(2);
-                                                for (char& c : tag) if (c == '+') c = '-';
-                                                locales.insert(tag);
-                                            } else if (tag.size() == 2 || (tag.size() == 6 && tag[2] == '-' && tag[3] == 'r')) {
-                                                if (tag.size() == 6) tag = tag.substr(0, 2) + "-" + tag.substr(4);
-                                                locales.insert(tag);
-                                            }
-                                        }
-                                    }
-                                };
-                                for (const auto& rd : lm.res_dirs) scan_locales(rd);
-                                for (const auto& dp : compile_proj_deps) {
-                                    auto dlit = native_proj.modules.find(dp);
-                                    if (dlit != native_proj.modules.end()) {
-                                        for (const auto& rd : dlit->second.res_dirs) scan_locales(rd);
-                                        scan_locales(dlit->second.dir / "build" / "generated" / "moko-resources" / "androidMain" / "res");
-                                    }
-                                }
-                                std::ofstream ofs(lc_xml);
-                                ofs << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-                                    << "<locale-config xmlns:android=\"http://schemas.android.com/apk/res/android\">\n";
-                                for (const auto& loc : locales) {
-                                    ofs << "    <locale android:name=\"" << loc << "\"/>\n";
-                                }
-                                ofs << "</locale-config>\n";
+                        if (!ec && it->is_directory(ec)) {
+                            std::string fn = it->path().filename().string();
+                            if (fn == "res") {
+                                add_res_dir(it->path());
+                                it.disable_recursion_pending();
+                            } else if (!spinel::is_generated_dir_for_active_variant(fn, variant, lm.active_flavor, lm.product_flavors)) {
+                                it.disable_recursion_pending();
                             }
-                            has_synth = true;
                         }
                     }
-                    if (has_synth) r_req.push_back("ARG=RES_DIR=" + synth_res.string());
                 }
+
+                // Collect transitive project dep res dirs + generated MOKO androidMain/res dirs
                 const bool merge_transitive_r = lm.is_android_app() || !native_proj.non_transitive_r_class();
-                r_req.push_back(std::string("ARG=EMIT_AAR_R=") + (lm.is_android_app() ? "1" : "0"));
+                std::vector<fs::path> dep_res_dirs;
                 if (merge_transitive_r) {
-                    // Include transitive project dep res dirs + generated MOKO androidMain/res dirs
                     std::set<std::string> visited_r_deps = {mp};
                     std::vector<std::string> r_stack = lm.project_deps;
                     for (const auto& dp : compile_proj_deps) r_stack.push_back(dp);
@@ -2146,30 +2195,78 @@ int main(int argc, char** argv) {
                         auto dlit = native_proj.modules.find(dp);
                         if (dlit != native_proj.modules.end()) {
                             for (const auto& rd : dlit->second.res_dirs) {
-                                if (fs::is_directory(rd, ec)) r_req.push_back("ARG=RES_DIR=" + rd);
+                                if (fs::is_directory(rd, ec)) dep_res_dirs.push_back(rd);
                             }
                             fs::path moko_res = dlit->second.dir / "build" / "generated" / "moko-resources" / "androidMain" / "res";
-                            if (fs::is_directory(moko_res, ec)) r_req.push_back("ARG=RES_DIR=" + moko_res.string());
+                            if (fs::is_directory(moko_res, ec)) dep_res_dirs.push_back(moko_res);
                             for (const auto& nd : dlit->second.project_deps) r_stack.push_back(nd);
                         }
                     }
-                    // Also include all AARs from resolved deps for merged R (+ per-AAR R.java for app modules)
-                    for (const auto& aar_p : resolved_aars) {
-                        r_req.push_back("ARG=AAR=" + aar_p);
-                    }
                 }
-                RpcResult rr = worker_rpc(port, "CODEGEN", r_req, !verbose);
-                if (rr.code == 0 && fs::is_directory(r_out, ec)) {
-                    for (const auto& e : fs::recursive_directory_iterator(r_out, ec)) {
-                        if (!ec && e.is_regular_file(ec) && e.path().extension() == ".java") {
-                            std::string rp = e.path().string();
-                            eff_java_sources.push_back(rp);
-                            all_srcs.push_back(rp);
+
+                // Declarative plugin resources, generic resValue(...), and generic android:localeConfig synthesis
+                fs::path synth_res = mod_out / "gen-res";
+                std::vector<fs::path> locale_scan_dirs = all_res_dirs;
+                locale_scan_dirs.insert(locale_scan_dirs.end(), dep_res_dirs.begin(), dep_res_dirs.end());
+                if (spinel::synthesize_android_resources(lm, locale_scan_dirs, synth_res)) {
+                    add_res_dir(synth_res);
+                }
+                for (const auto& drd : dep_res_dirs) add_res_dir(drd);
+
+                // Compute R_CLASS cache digest over all res dirs + resolved AARs + config
+                std::vector<std::string> r_tokens = {
+                    "r-v1",
+                    lm.namespace_name,
+                    lm.is_android_app() ? "aar1" : "aar0",
+                    merge_transitive_r ? "tr1" : "tr0"
+                };
+                for (const auto& rv : lm.res_values) r_tokens.push_back("rv:" + rv);
+                std::vector<std::string> r_extra_files;
+                if (merge_transitive_r) r_extra_files = resolved_aars;
+                std::string r_sig = spinel::compute_codegen_inputs_sig(all_res_dirs, r_extra_files, r_tokens);
+
+                std::vector<std::string> cached_r;
+                if (spinel::is_codegen_cache_fresh(r_sig_file, r_sig, r_out, cached_r)) {
+                    for (const auto& rp : cached_r) {
+                        eff_java_sources.push_back(rp);
+                        all_srcs.push_back(rp);
+                    }
+                } else if (require_worker()) {
+                    // Manifest pre-check for missing @xml/* or @raw/* file resources before burning kotlinc time
+                    if (lm.is_android_app() && !lm.manifest_file.empty() && fs::is_regular_file(lm.manifest_file, ec)) {
+                        auto missing_refs = spinel::find_missing_manifest_file_refs(
+                            spinel::pl_read_file(lm.manifest_file), all_res_dirs);
+                        if (!missing_refs.empty()) {
+                            std::lock_guard<std::mutex> lk(io_mu);
+                            std::cerr << "  [warn] " << mp << " AndroidManifest.xml references missing file resource(s):";
+                            for (const auto& mr : missing_refs) std::cerr << " " << mr;
+                            std::cerr << "\n";
                         }
                     }
-                    if (verbose) {
-                        std::lock_guard<std::mutex> lk(io_mu);
-                        std::cout << "  [codegen] " << mp << " " << rr.header_line << "\n";
+                    std::vector<std::string> r_req = {
+                        "ENGINE=R_CLASS",
+                        "PKG=" + lm.namespace_name,
+                        "OUT_COMMON=" + r_out.string(),
+                        std::string("ARG=EMIT_AAR_R=") + (lm.is_android_app() ? "1" : "0")
+                    };
+                    for (const auto& rd : all_res_dirs) r_req.push_back("ARG=RES_DIR=" + rd.string());
+                    if (merge_transitive_r) {
+                        for (const auto& aar_p : resolved_aars) r_req.push_back("ARG=AAR=" + aar_p);
+                    }
+                    RpcResult rr = worker_rpc(port, "CODEGEN", r_req, !verbose);
+                    if (rr.code == 0 && fs::is_directory(r_out, ec)) {
+                        spinel::save_codegen_sig(r_sig_file, r_sig);
+                        for (const auto& e : fs::recursive_directory_iterator(r_out, ec)) {
+                            if (!ec && e.is_regular_file(ec) && e.path().extension() == ".java") {
+                                std::string rp = e.path().string();
+                                eff_java_sources.push_back(rp);
+                                all_srcs.push_back(rp);
+                            }
+                        }
+                        if (verbose) {
+                            std::lock_guard<std::mutex> lk(io_mu);
+                            std::cout << "  [codegen] " << mp << " " << rr.header_line << "\n";
+                        }
                     }
                 }
             }
@@ -2217,11 +2314,11 @@ int main(int argc, char** argv) {
             req.push_back("ARG=" + cp_joined.str());
             req.push_back("ARG=-Xuse-fast-jar-file-system");
             req.push_back("ARG=-Xbackend-threads=" + std::to_string(per_mod_threads));
-            if (!has_xplugin && !m.pluginClasspath.empty()) {
+            if (!has_xplugin && !eff_plugin_cp.empty()) {
                 std::set<std::string> sp;
                 std::ostringstream ps;
                 bool first = true;
-                for (const auto& pj : m.pluginClasspath) {
+                for (const auto& pj : eff_plugin_cp) {
                     if (sp.insert(pj).second) { if (!first) ps << ","; ps << pj; first = false; }
                 }
                 req.push_back("ARG=-Xplugin=" + ps.str());
