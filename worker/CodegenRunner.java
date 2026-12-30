@@ -250,6 +250,49 @@ public final class CodegenRunner {
     }
 
     /**
+     * Gradle-free Compose Multiplatform Resources generator via
+     * org.jetbrains.compose.resources.GeneratedResClassSpecKt (zero Gradle types!).
+     */
+    public static Result runComposeResources(
+            Path spinelHome,
+            List<String> repos,
+            String composeVersion,
+            String pkg,
+            Path composeResDir,
+            Path outKtDir
+    ) {
+        if (!Files.isDirectory(composeResDir)) {
+            return new Result(0, "no composeResources dir");
+        }
+        try {
+            MavenResolver resolver = new MavenResolver(spinelHome, repos, false);
+            String ver = (composeVersion == null || composeVersion.isEmpty()) ? "1.12.2" : composeVersion;
+            MavenResolver.ResolveResult rr = resolver.resolve(
+                    List.of(new MavenResolver.Coord("org.jetbrains.compose", "compose-gradle-plugin", ver, false, Collections.emptySet())),
+                    "jvm", "runtime"
+            );
+            if (rr.compileFiles.isEmpty()) {
+                return new Result(1, "Could not resolve org.jetbrains.compose:compose-gradle-plugin:" + ver);
+            }
+            URL[] urls = new URL[rr.compileFiles.size()];
+            for (int i = 0; i < rr.compileFiles.size(); i++) urls[i] = Paths.get(rr.compileFiles.get(i)).toUri().toURL();
+
+            try (URLClassLoader cl = new URLClassLoader(urls, CodegenRunner.class.getClassLoader())) {
+                Class<?> specKt = cl.loadClass("org.jetbrains.compose.resources.GeneratedResClassSpecKt");
+                Method getResSpec = specKt.getMethod("getResFileSpec", String.class, String.class, String.class, boolean.class);
+                Object resFileSpec = getResSpec.invoke(null, pkg, "composeResources/" + pkg + "/", "Res", true);
+                Files.createDirectories(outKtDir);
+                resFileSpec.getClass().getMethod("writeTo", Path.class).invoke(resFileSpec, outKtDir);
+                return new Result(0, "Compose Res.kt generated (" + pkg + ")");
+            }
+        } catch (Throwable t) {
+            Result r = new Result(1, "COMPOSE_RES error");
+            r.logs.add(t.toString());
+            return r;
+        }
+    }
+
+    /**
      * Gradle-free KSP standalone runner via com.google.devtools.ksp:symbol-processing-cmdline (KSPJvmMain).
      */
     public static Result runKspStandalone(

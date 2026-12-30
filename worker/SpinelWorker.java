@@ -1080,6 +1080,33 @@ public class SpinelWorker {
                             out.println("LOG:" + t.toString());
                         }
                         out.println("DONE");
+                    } else if (cmd.equals("RUN_TASK")) {
+                        try {
+                            String clsName = "", methodName = "";
+                            List<Path> cp = new ArrayList<>();
+                            List<String> posArgs = new ArrayList<>();
+                            Map<String, String> props = new LinkedHashMap<>();
+                            for (String l : lines) {
+                                if (l.startsWith("CLASS=")) clsName = l.substring(6).trim();
+                                else if (l.startsWith("METHOD=")) methodName = l.substring(7).trim();
+                                else if (l.startsWith("CP=")) cp.add(Paths.get(l.substring(3)));
+                                else if (l.startsWith("ARG=")) posArgs.add(l.substring(4));
+                                else if (l.startsWith("PROP=")) {
+                                    String kv = l.substring(5);
+                                    int eq = kv.indexOf('=');
+                                    if (eq > 0) props.put(kv.substring(0, eq), kv.substring(eq + 1));
+                                }
+                            }
+                            GradleTaskRunner.Result tr = GradleTaskRunner.runTask(cp, clsName, methodName, posArgs, props);
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=" + tr.code + " MS=" + ms + " " + tr.summary);
+                            for (String lg : tr.logs) out.println("LOG:" + lg);
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
                     } else if (cmd.equals("CODEGEN")) {
                         try {
                             String engine = "", pkg = "", clsName = "MR", target = "android", version = "";
@@ -1127,6 +1154,8 @@ public class SpinelWorker {
                                 cr = CodegenRunner.runMokoResources(inDir, pkg, clsName, target, outCommon, outTarget, outRes);
                             } else if (engine.equals("MANIFEST_MERGE") && mainManifest != null && outManifest != null) {
                                 cr = CodegenRunner.runManifestMerger(spinelHome, repos, version, mainManifest, libManifests, outManifest, placeholders);
+                            } else if (engine.equals("COMPOSE_RES") && inDir != null && outCommon != null) {
+                                cr = CodegenRunner.runComposeResources(spinelHome, repos, version, pkg, inDir, outCommon);
                             } else if (engine.equals("KSP")) {
                                 cr = CodegenRunner.runKspStandalone(spinelHome, repos, version, extraArgs);
                             } else {

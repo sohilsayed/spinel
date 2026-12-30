@@ -24,6 +24,7 @@ copy /Y worker\SpinelWorker.java "%DEST%\worker\SpinelWorker.java" >nul
 copy /Y worker\AndroidStubResolver.java "%DEST%\worker\AndroidStubResolver.java" >nul
 copy /Y worker\MavenResolver.java "%DEST%\worker\MavenResolver.java" >nul
 copy /Y worker\CodegenRunner.java "%DEST%\worker\CodegenRunner.java" >nul
+copy /Y worker\GradleTaskRunner.java "%DEST%\worker\GradleTaskRunner.java" >nul
 copy /Y worker\SpinelTestRunner.java "%DEST%\worker\SpinelTestRunner.java" >nul
 if exist worker\*.class copy /Y worker\*.class "%DEST%\worker\" >nul
 popd
