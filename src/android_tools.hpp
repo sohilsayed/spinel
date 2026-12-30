@@ -16,11 +16,54 @@ namespace spinel {
 
 namespace fs = std::filesystem;
 
+inline std::string project_state_key(const fs::path& proj_root) {
+    std::string raw_name = proj_root.filename().string();
+    if (raw_name.empty()) raw_name = "project";
+    std::string safe;
+    safe.reserve(raw_name.size());
+    for (char c : raw_name) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') safe.push_back(c);
+        else safe.push_back('_');
+    }
+    if (safe.size() > 32) safe.resize(32);
+    std::string full_hash = hash_str_hex(proj_root.string());
+    if (full_hash.size() > 8) full_hash.resize(8);
+    return safe + "-" + full_hash;
+}
+
+inline fs::path resolve_spinel_home(
+    const std::string& spinel_home_env,
+    const std::string& gradle_user_home_env,
+    const std::string& user_home_env
+) {
+    if (!spinel_home_env.empty()) {
+        return fs::path(spinel_home_env);
+    }
+    if (!gradle_user_home_env.empty()) {
+        fs::path g(gradle_user_home_env);
+        // Strip trailing separator(s) so "D:\.gradle\" gives parent "D:\" instead of "D:\.gradle".
+        if (!g.has_filename() && g.parent_path() != g) {
+            g = g.parent_path();
+        }
+        fs::path parent = g.parent_path();
+        if (!parent.empty() && parent != g) {
+            return parent / ".spinel";
+        }
+        return g / ".spinel";
+    }
+    if (!user_home_env.empty()) {
+        return fs::path(user_home_env) / ".spinel";
+    }
+    return fs::temp_directory_path() / "spinel";
+}
+
 inline fs::path find_project_root(const fs::path& start = fs::current_path()) {
     fs::path cur = fs::absolute(start);
     while (true) {
         if (fs::is_regular_file(cur / "settings.gradle.kts") ||
-            fs::is_regular_file(cur / "settings.gradle")) {
+            fs::is_regular_file(cur / "settings.gradle") ||
+            fs::is_regular_file(cur / "build.gradle.kts") ||
+            fs::is_regular_file(cur / "build.gradle")) {
             return cur;
         }
         fs::path parent = cur.parent_path();
@@ -57,9 +100,10 @@ inline std::vector<std::string> resolve_extract_props(
     const std::string& target_module,
     const std::vector<std::string>& explicit_props
 ) {
+    (void)proj_root;
     if (!explicit_props.empty()) return explicit_props;
-    bool is_desktop_target = target_module.rfind(":desktop", 0) == 0;
-    fs::path pf = extract_props_file(graph_out, is_desktop_target);
+    bool is_profile = !target_module.empty() && target_module.rfind(":desktop", 0) == 0;
+    fs::path pf = extract_props_file(graph_out, is_profile);
     std::vector<std::string> saved;
     if (fs::is_regular_file(pf)) {
         std::ifstream ifs(pf);
@@ -67,18 +111,6 @@ inline std::vector<std::string> resolve_extract_props(
         while (std::getline(ifs, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
             if (!line.empty()) saved.push_back(line);
-        }
-    }
-    if (is_desktop_target && !has_desktop_prop(saved) && !proj_root.empty()) {
-        fs::path settings = proj_root / "settings.gradle.kts";
-        if (fs::is_regular_file(settings)) {
-            std::ifstream sf(settings);
-            std::ostringstream ss;
-            ss << sf.rdbuf();
-            std::string txt = ss.str();
-            if (txt.find("chimahon.desktop") != std::string::npos) {
-                saved.push_back("-Pchimahon.desktop=true");
-            }
         }
     }
     return saved;
@@ -153,10 +185,14 @@ inline fs::path ensure_worker_compiled(
 ) {
     fs::path worker_src = find_bundled_file(exe_dir, "worker/SpinelWorker.java");
     fs::path resolver_src = find_bundled_file(exe_dir, "worker/AndroidStubResolver.java");
+    fs::path maven_src = find_bundled_file(exe_dir, "worker/MavenResolver.java");
+    fs::path codegen_src = find_bundled_file(exe_dir, "worker/CodegenRunner.java");
     auto worker_uptodate = [&](const fs::path& dir) -> bool {
         fs::path cls = dir / "SpinelWorker.class";
         if (!fs::is_regular_file(cls)) return false;
         if (!resolver_src.empty() && !fs::is_regular_file(dir / "AndroidStubResolver.class")) return false;
+        if (!maven_src.empty() && !fs::is_regular_file(dir / "MavenResolver.class")) return false;
+        if (!codegen_src.empty() && !fs::is_regular_file(dir / "CodegenRunner.class")) return false;
         std::error_code ec;
         auto cls_mt = fs::last_write_time(cls, ec);
         if (ec) return false;
@@ -164,6 +200,14 @@ inline fs::path ensure_worker_compiled(
         if (!resolver_src.empty()) {
             auto rcls_mt = fs::last_write_time(dir / "AndroidStubResolver.class", ec);
             if (ec || rcls_mt < fs::last_write_time(resolver_src, ec)) return false;
+        }
+        if (!maven_src.empty()) {
+            auto mcls_mt = fs::last_write_time(dir / "MavenResolver.class", ec);
+            if (ec || mcls_mt < fs::last_write_time(maven_src, ec)) return false;
+        }
+        if (!codegen_src.empty()) {
+            auto ccls_mt = fs::last_write_time(dir / "CodegenRunner.class", ec);
+            if (ec || ccls_mt < fs::last_write_time(codegen_src, ec)) return false;
         }
         return true;
     };
@@ -173,7 +217,7 @@ inline fs::path ensure_worker_compiled(
     }
     if (worker_src.empty()) return {};
 
-    // Auto-compile SpinelWorker.java (+ AndroidStubResolver.java) into cache_root/worker-classes
+    // Auto-compile SpinelWorker.java (+ helper classes) into cache_root/worker-classes
     fs::path out_dir = cache_root / "worker-classes";
     fs::path cached_cls = out_dir / "SpinelWorker.class";
     std::error_code ec;
@@ -191,15 +235,58 @@ inline fs::path ensure_worker_compiled(
         if (!cp.empty()) cp += cp_sep;
         cp += d8_jar;
     }
-    std::cout << "[spinel] Auto-compiling SpinelWorker.java -> " << out_dir.string() << "...\n";
+    std::cout << "[spinel] Compiling worker -> " << out_dir.string() << "...\n";
     std::vector<std::string> jc_args = {"-cp", cp, "-d", out_dir.string(), worker_src.string()};
     if (!resolver_src.empty()) jc_args.push_back(resolver_src.string());
+    if (!maven_src.empty()) jc_args.push_back(maven_src.string());
+    if (!codegen_src.empty()) jc_args.push_back(codegen_src.string());
     int rc = run_process("javac", jc_args, false);
     if (rc != 0 || !fs::is_regular_file(cached_cls)) {
         std::cerr << "[spinel] ERROR: failed to auto-compile SpinelWorker.java (exit=" << rc << ")\n";
         return {};
     }
     return out_dir;
+}
+
+inline bool bootstrap_bta_and_r8(
+    const fs::path& exe_dir,
+    const fs::path& cache_root,
+    const std::string& kotlin_ver
+) {
+    fs::path maven_src = find_bundled_file(exe_dir, "worker/MavenResolver.java");
+    if (maven_src.empty()) return false;
+    fs::path out_dir = cache_root / "worker-classes";
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+    fs::path cls = out_dir / "MavenResolver.class";
+    if (!fs::is_regular_file(cls) || fs::last_write_time(cls, ec) < fs::last_write_time(maven_src, ec)) {
+        std::cout << "[spinel] Bootstrapping MavenResolver (zero external deps)...\n";
+        int rc = run_process("javac", {"-d", out_dir.string(), maven_src.string()}, false);
+        if (rc != 0 || !fs::is_regular_file(cls)) return false;
+    }
+    std::string kv = kotlin_ver.empty() ? "2.4.0" : kotlin_ver;
+    std::cout << "[spinel] Downloading Kotlin BTA " << kv << " + R8 into "
+              << (cache_root / "caches" / "modules-2").string() << "...\n";
+    std::vector<std::string> args = {
+        "-cp", out_dir.string(), "MavenResolver",
+        "--spinel-home", cache_root.string(),
+        "--platform", "jvm",
+        "--scope", "runtime",
+        "--repo", "https://repo.maven.apache.org/maven2/",
+        "--repo", "https://dl.google.com/dl/android/maven2/",
+        "--dep", "org.jetbrains.kotlin:kotlin-build-tools-api:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-build-tools-impl:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-build-tools-cri-impl:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-compiler-embeddable:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-compiler-runner:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-tooling-core:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-stdlib:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-reflect:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-daemon-embeddable:" + kv,
+        "--dep", "org.jetbrains.kotlin:kotlin-script-runtime:" + kv,
+        "--dep", "com.android.tools:r8:8.13.25"
+    };
+    return run_process("java", args, false) == 0;
 }
 
 inline fs::path ensure_test_runner_compiled(const fs::path& exe_dir, const fs::path& cache_root) {
@@ -264,50 +351,39 @@ inline Aapt2Result run_incremental_aapt2(
 #endif
     if (!fs::is_regular_file(aapt2)) return res;
 
-    fs::path flat_dir = mod_out / "res-flat";
+    fs::path zip_dir = mod_out / "res-zips";
     fs::path gen_r = mod_out / "gen-r";
     fs::path out_ap = mod_out / "resources.ap_";
     fs::path man_path = mod_out / "res.manifest";
-    fs::create_directories(flat_dir);
+    fs::create_directories(zip_dir);
     fs::create_directories(gen_r);
 
+    auto prev = fs::exists(man_path) ? load_manifest(man_path) : std::map<std::string, std::string>{};
     std::map<std::string, std::string> curr;
-    curr["__MANIFEST__"] = hash_file_hex(manifest_file);
+    curr["__MANIFEST__"] = fast_hash_file(manifest_file, prev["__MANIFEST__"]);
     for (const auto& rd : res_dirs) {
         if (!fs::is_directory(rd)) continue;
         for (const auto& e : fs::recursive_directory_iterator(rd)) {
             if (e.is_regular_file()) {
-                curr[e.path().string()] = hash_file_hex(e.path().string());
+                std::string p = e.path().string();
+                auto it = prev.find(p);
+                curr[p] = fast_hash_file(p, it == prev.end() ? "" : it->second);
             }
         }
     }
 
-    auto prev = fs::exists(man_path) ? load_manifest(man_path) : std::map<std::string, std::string>{};
-    std::vector<std::string> modified;
-    bool manifest_changed = (prev["__MANIFEST__"] != curr["__MANIFEST__"]);
-    bool any_removed = false;
-    for (const auto& [k, v] : curr) {
-        if (k == "__MANIFEST__") continue;
-        auto it = prev.find(k);
-        if (it == prev.end() || it->second != v) modified.push_back(k);
-    }
-    for (const auto& [k, _] : prev) {
-        if (k == "__MANIFEST__") continue;
-        if (!curr.count(k)) {
-            any_removed = true;
-            // Clean flat_dir on removal to guarantee no stale .flat files
-            std::error_code ec;
-            fs::remove_all(flat_dir, ec);
-            fs::create_directories(flat_dir, ec);
-            modified.clear();
-            for (const auto& [ck, _cv] : curr) {
-                if (ck != "__MANIFEST__") modified.push_back(ck);
+    bool any_change = (prev.size() != curr.size()) || !fs::is_regular_file(out_ap);
+    if (!any_change) {
+        for (const auto& [k, v] : curr) {
+            auto it = prev.find(k);
+            if (it == prev.end() || entry_content_hash(it->second) != entry_content_hash(v)) {
+                any_change = true;
+                break;
             }
-            break;
         }
     }
 
-    if (modified.empty() && !manifest_changed && !any_removed && fs::is_regular_file(out_ap)) {
+    if (!any_change) {
         res.ok = true;
         res.changed = false;
         res.ap_file = out_ap.string();
@@ -316,12 +392,18 @@ inline Aapt2Result run_incremental_aapt2(
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    for (const auto& f : modified) {
-        int rc = run_process(aapt2.string(), {"compile", f, "-o", flat_dir.string()}, false);
+    std::vector<std::string> res_zips;
+    size_t rd_idx = 0;
+    for (const auto& rd : res_dirs) {
+        if (!fs::is_directory(rd)) continue;
+        // Single ZIP per res dir instead of thousands of loose .flat files (dramatically faster on HDDs!)
+        fs::path rz = zip_dir / ("res-" + std::to_string(rd_idx++) + ".zip");
+        int rc = run_process(aapt2.string(), {"compile", "--dir", rd, "-o", rz.string()}, false);
         if (rc != 0) {
-            std::cerr << "[spinel] ERROR: aapt2 compile failed on " << f << "\n";
+            std::cerr << "[spinel] ERROR: aapt2 compile --dir failed on " << rd << "\n";
             return res;
         }
+        if (fs::is_regular_file(rz)) res_zips.push_back(rz.string());
     }
 
     std::vector<std::string> link_args = {
@@ -332,11 +414,7 @@ inline Aapt2Result run_incremental_aapt2(
         "--java", gen_r.string(),
         "--auto-add-overlay"
     };
-    for (const auto& e : fs::directory_iterator(flat_dir)) {
-        if (e.is_regular_file() && e.path().extension() == ".flat") {
-            link_args.push_back(e.path().string());
-        }
-    }
+    for (const auto& rz : res_zips) link_args.push_back(rz);
     int lrc = run_process(aapt2.string(), link_args, false);
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::steady_clock::now() - t0).count();
@@ -345,7 +423,7 @@ inline Aapt2Result run_incremental_aapt2(
         return res;
     }
     save_manifest(man_path, curr);
-    std::cout << "[spinel] AAPT2 (" << modified.size() << " res compiled + linked) in " << ms << " ms\n";
+    std::cout << "[spinel] AAPT2 (" << res_zips.size() << " res bundle(s) compiled + linked) in " << ms << " ms\n";
     res.ok = true;
     res.changed = true;
     res.ap_file = out_ap.string();
@@ -660,7 +738,7 @@ inline void sync_targeted_codegen(
         if (!d.empty() && fs::is_directory(d)) sq_scan_dirs.push_back(d);
     }
     if (sq_scan_dirs.empty()) {
-        for (const auto& sub : {"src/main/sqldelight", "src/main/sqldelightanime", "src/commonMain/sqldelight"}) {
+        for (const auto& sub : {"src/main/sqldelight", "src/commonMain/sqldelight"}) {
             fs::path d = fs::path(mod_dir) / sub;
             if (fs::is_directory(d)) sq_scan_dirs.push_back(d);
         }

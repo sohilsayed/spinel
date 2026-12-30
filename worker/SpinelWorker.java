@@ -479,6 +479,29 @@ public class SpinelWorker {
                                 out.println("CODE=1 MS=0");
                                 out.println("LOG:BTA_COMPILE requires DEST= and IC_DIR=");
                             } else {
+                                if (mode.equals("CLEAN")) {
+                                    // Clear stale .class and IC cache outputs so deleted sources never linger.
+                                    final Path cleanDest = destDir;
+                                    final Path cleanIc = icDir;
+                                    if (Files.isDirectory(cleanDest)) {
+                                        try (var s = Files.walk(cleanDest)) {
+                                            s.sorted(Comparator.reverseOrder()).forEach(p -> {
+                                                if (!p.equals(cleanDest)) {
+                                                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                                                }
+                                            });
+                                        }
+                                    }
+                                    if (Files.isDirectory(cleanIc)) {
+                                        try (var s = Files.walk(cleanIc)) {
+                                            s.sorted(Comparator.reverseOrder()).forEach(p -> {
+                                                if (!p.equals(cleanIc)) {
+                                                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
                                 Files.createDirectories(destDir);
                                 Files.createDirectories(icDir);
 
@@ -1051,6 +1074,165 @@ public class SpinelWorker {
                                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                                 out.println("CODE=0 MS=" + ms + " JARS=" + copied);
                             }
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
+                    } else if (cmd.equals("CODEGEN")) {
+                        try {
+                            String engine = "", pkg = "", clsName = "MR", target = "android", version = "";
+                            Path spinelHome = null, inDir = null, outCommon = null, outTarget = null, outRes = null;
+                            Path mainManifest = null, outManifest = null;
+                            List<Path> libManifests = new ArrayList<>();
+                            List<String> repos = new ArrayList<>();
+                            List<String> extraArgs = new ArrayList<>();
+                            Map<String, String> placeholders = new LinkedHashMap<>();
+                            for (String l : lines) {
+                                if (l.startsWith("ENGINE=")) engine = l.substring(7).trim();
+                                else if (l.startsWith("SPINEL_HOME=")) spinelHome = Paths.get(l.substring(12));
+                                else if (l.startsWith("PKG=")) pkg = l.substring(4).trim();
+                                else if (l.startsWith("CLASS=")) clsName = l.substring(6).trim();
+                                else if (l.startsWith("TARGET=")) target = l.substring(7).trim();
+                                else if (l.startsWith("VERSION=")) version = l.substring(8).trim();
+                                else if (l.startsWith("IN_DIR=")) inDir = Paths.get(l.substring(7));
+                                else if (l.startsWith("OUT_COMMON=")) outCommon = Paths.get(l.substring(11));
+                                else if (l.startsWith("OUT_TARGET=")) outTarget = Paths.get(l.substring(11));
+                                else if (l.startsWith("OUT_RES=")) outRes = Paths.get(l.substring(8));
+                                else if (l.startsWith("MAIN_MANIFEST=")) mainManifest = Paths.get(l.substring(14));
+                                else if (l.startsWith("LIB_MANIFEST=")) libManifests.add(Paths.get(l.substring(13)));
+                                else if (l.startsWith("OUT_MANIFEST=")) outManifest = Paths.get(l.substring(13));
+                                else if (l.startsWith("REPO=")) repos.add(l.substring(5).trim());
+                                else if (l.startsWith("ARG=")) extraArgs.add(l.substring(4));
+                                else if (l.startsWith("PLACEHOLDER=")) {
+                                    String kv = l.substring(12);
+                                    int eq = kv.indexOf('=');
+                                    if (eq > 0) placeholders.put(kv.substring(0, eq), kv.substring(eq + 1));
+                                }
+                            }
+                            if (spinelHome == null) {
+                                String envSh = System.getenv("SPINEL_HOME");
+                                String guh = System.getenv("GRADLE_USER_HOME");
+                                if (envSh != null && !envSh.isEmpty()) spinelHome = Paths.get(envSh);
+                                else if (guh != null && !guh.isEmpty()) {
+                                    Path gp = Paths.get(guh).getParent();
+                                    spinelHome = (gp != null ? gp : Paths.get(guh)).resolve(".spinel");
+                                } else {
+                                    spinelHome = Paths.get(System.getProperty("user.home", ".")).resolve(".spinel");
+                                }
+                            }
+                            CodegenRunner.Result cr;
+                            if (engine.equals("MOKO_RES") && inDir != null && outCommon != null && outTarget != null) {
+                                cr = CodegenRunner.runMokoResources(inDir, pkg, clsName, target, outCommon, outTarget, outRes);
+                            } else if (engine.equals("MANIFEST_MERGE") && mainManifest != null && outManifest != null) {
+                                cr = CodegenRunner.runManifestMerger(spinelHome, repos, version, mainManifest, libManifests, outManifest, placeholders);
+                            } else if (engine.equals("KSP")) {
+                                cr = CodegenRunner.runKspStandalone(spinelHome, repos, version, extraArgs);
+                            } else {
+                                cr = new CodegenRunner.Result(1, "Unsupported or incomplete CODEGEN request: " + engine);
+                            }
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=" + cr.code + " MS=" + ms + " " + cr.summary);
+                            for (String lg : cr.logs) out.println("LOG:" + lg);
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
+                    } else if (cmd.equals("PACK_CLASSES_JAR")) {
+                        try {
+                            Path srcDir = null, outJar = null;
+                            for (String l : lines) {
+                                if (l.startsWith("SRC_DIR=")) srcDir = Paths.get(l.substring(8));
+                                else if (l.startsWith("OUT_JAR=")) outJar = Paths.get(l.substring(8));
+                            }
+                            if (srcDir == null || outJar == null || !Files.isDirectory(srcDir)) {
+                                out.println("CODE=1 MS=0");
+                                out.println("LOG:PACK_CLASSES_JAR requires valid SRC_DIR= and OUT_JAR=");
+                            } else {
+                                if (outJar.getParent() != null) Files.createDirectories(outJar.getParent());
+                                Path tmpJar = outJar.resolveSibling(outJar.getFileName().toString() + ".tmp");
+                                int[] count = {0};
+                                byte[] buf = new byte[65536];
+                                Set<String> seen = new HashSet<>();
+                                final Path base = srcDir;
+                                try {
+                                    try (ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(tmpJar), 1 << 20))) {
+                                        try (var stream = Files.walk(base)) {
+                                            stream.filter(Files::isRegularFile).sorted().forEach(f -> {
+                                                try {
+                                                    String rel = base.relativize(f).toString().replace('\\', '/');
+                                                    writeStoredFile(zos, rel, f, seen, buf);
+                                                    count[0]++;
+                                                } catch (IOException ex) {
+                                                    throw new UncheckedIOException(ex);
+                                                }
+                                            });
+                                        }
+                                    }
+                                    Files.move(tmpJar, outJar, StandardCopyOption.REPLACE_EXISTING);
+                                } catch (Throwable ex) {
+                                    Files.deleteIfExists(tmpJar);
+                                    throw ex;
+                                }
+                                long ms = (System.nanoTime() - t0) / 1_000_000L;
+                                out.println("CODE=0 MS=" + ms + " ENTRIES=" + count[0]);
+                            }
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
+                    } else if (cmd.equals("RESOLVE_DEPS")) {
+                        try {
+                            Path spinelHome = null;
+                            String platform = "jvm";
+                            String scope = "compile";
+                            boolean offline = false;
+                            List<String> repos = new ArrayList<>();
+                            List<MavenResolver.Coord> roots = new ArrayList<>();
+                            for (String l : lines) {
+                                if (l.startsWith("SPINEL_HOME=")) spinelHome = Paths.get(l.substring(12));
+                                else if (l.startsWith("PLATFORM=")) platform = l.substring(9).trim();
+                                else if (l.startsWith("SCOPE=")) scope = l.substring(6).trim();
+                                else if (l.equals("OFFLINE=1")) offline = true;
+                                else if (l.startsWith("REPO=")) repos.add(l.substring(5).trim());
+                                else if (l.startsWith("DEP=") || l.startsWith("BOM=")) {
+                                    boolean isPlat = l.startsWith("BOM=");
+                                    String raw = l.substring(4).trim();
+                                    String[] parts = raw.split(":");
+                                    if (parts.length >= 2) {
+                                        String g = parts[0], a = parts[1];
+                                        String v = parts.length >= 3 ? parts[2] : "";
+                                        roots.add(new MavenResolver.Coord(g, a, v, isPlat, Collections.emptySet()));
+                                    }
+                                }
+                            }
+                            if (spinelHome == null) {
+                                String envSh = System.getenv("SPINEL_HOME");
+                                String guh = System.getenv("GRADLE_USER_HOME");
+                                if (envSh != null && !envSh.isEmpty()) spinelHome = Paths.get(envSh);
+                                else if (guh != null && !guh.isEmpty()) {
+                                    Path gp = Paths.get(guh).getParent();
+                                    spinelHome = (gp != null ? gp : Paths.get(guh)).resolve(".spinel");
+                                } else {
+                                    spinelHome = Paths.get(System.getProperty("user.home", ".")).resolve(".spinel");
+                                }
+                            }
+                            MavenResolver resolver = new MavenResolver(spinelHome, repos, offline);
+                            MavenResolver.ResolveResult r = resolver.resolve(roots, platform, scope);
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=0 MS=" + ms
+                                + " FILES=" + r.compileFiles.size()
+                                + " GRADLE=" + r.reusedFromGradle
+                                + " M2=" + r.reusedFromM2
+                                + " SPINEL=" + r.reusedFromSpinel
+                                + " DL=" + r.downloaded);
+                            for (String f : r.compileFiles) out.println("FILE:" + f);
+                            for (String w : r.warnings) out.println("LOG:WARN: " + w);
                         } catch (Throwable t) {
                             long ms = (System.nanoTime() - t0) / 1_000_000L;
                             out.println("CODE=1 MS=" + ms);

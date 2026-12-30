@@ -151,9 +151,9 @@ public class SpinelTestRunner {
         }
 
         if (j5Classes.isEmpty() && j4Classes.isEmpty()) {
-            System.out.println("[spinel test] No JUnit 4/5 test classes found in " + classesDir
+            System.err.println("[spinel test] ERROR: No JUnit 4/5 test classes found in " + classesDir
                     + (filter.isEmpty() ? "" : (" matching '" + filter + "'")));
-            System.exit(0);
+            System.exit(1);
         }
 
         long t0 = System.nanoTime();

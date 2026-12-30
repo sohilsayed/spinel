@@ -1,4 +1,7 @@
+#include "../src/android_tools.hpp"
 #include "../src/hash.hpp"
+#include "../src/project_loader.hpp"
+#include "../src/toml_parser.hpp"
 #include "../src/json.hpp"
 #include "../src/process.hpp"
 #include "../src/tasks.hpp"
@@ -178,6 +181,184 @@ static void test_post_tasks_and_android_stubs_json() {
     CHECK(as->get("logStubCalls") && as->get("logStubCalls")->boolean == true, "logStubCalls parsed");
 }
 
+static void test_resolve_spinel_home() {
+    CHECK(spinel::resolve_spinel_home("E:\\my-spinel", "D:\\.gradle", "C:\\Users\\dev") == fs::path("E:\\my-spinel"),
+          "SPINEL_HOME takes highest precedence");
+    CHECK(spinel::resolve_spinel_home("", "D:\\.gradle", "C:\\Users\\dev") == fs::path("D:\\.spinel"),
+          "GRADLE_USER_HOME places .spinel as sibling");
+    CHECK(spinel::resolve_spinel_home("", "D:\\.gradle\\", "C:\\Users\\dev") == fs::path("D:\\.spinel"),
+          "GRADLE_USER_HOME trailing slash handled");
+    CHECK(spinel::resolve_spinel_home("", "D:\\cache\\gradle-home", "C:\\Users\\dev") == fs::path("D:\\cache\\.spinel"),
+          "nested GRADLE_USER_HOME places .spinel as sibling");
+    CHECK(spinel::resolve_spinel_home("", "", "C:\\Users\\dev") == fs::path("C:\\Users\\dev\\.spinel"),
+          "falls back to user home .spinel when env unset");
+    std::string pkey = spinel::project_state_key(fs::path("F:\\sohil\\github\\mihon"));
+    CHECK(pkey.rfind("mihon-", 0) == 0 && pkey.size() == 14,
+          "project_state_key uses readable folder name plus 8-char hash");
+}
+
+static void test_toml_and_project_loader() {
+    // 1. Parse version catalog TOML (strings, inline tables, version.ref, bundles, BOM, plugins)
+    std::string toml = R"(
+[versions]
+kotlin = "2.4.0"
+okhttp = "5.3.2"
+coroutines = { require = "1.10.1" }
+
+[libraries]
+jsoup = "org.jsoup:jsoup:1.22.2"
+okhttp-core = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+okhttp-logging = { module = "com.squareup.okhttp3:logging-interceptor", version.ref = "okhttp" }
+coil-bom = { module = "io.coil-kt.coil3:coil-bom", version = "3.5.0" }
+coil-core = { module = "io.coil-kt.coil3:coil" }
+coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version.ref = "coroutines" }
+
+[bundles]
+okhttp = [
+    "okhttp-core",
+    "okhttp-logging",
+]
+
+[plugins]
+serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+)";
+    auto cat = spinel::parse_version_catalog_str("libs", toml);
+    CHECK(cat.versions["kotlin"] == "2.4.0", "toml version parsed");
+    CHECK(cat.versions["coroutines"] == "1.10.1", "toml rich version parsed");
+    CHECK(cat.libraries["jsoup"].coord() == "org.jsoup:jsoup:1.22.2", "toml string coord");
+    CHECK(cat.libraries["okhttp.core"].coord() == "com.squareup.okhttp3:okhttp:5.3.2", "toml version.ref normalized alias");
+    CHECK(cat.libraries["coil.core"].group == "io.coil-kt.coil3" && cat.libraries["coil.core"].version.empty(), "toml versionless BOM lib");
+    CHECK(cat.libraries["coroutines.core"].coord() == "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1", "toml group/name/version.ref");
+    CHECK(cat.bundles["okhttp"].size() == 2, "toml multiline bundle parsed");
+    CHECK(cat.plugins["serialization"].id == "org.jetbrains.kotlin.plugin.serialization", "toml plugin parsed");
+
+    // 2. Typesafe project accessor conversion
+    CHECK(spinel::typesafe_accessor_to_project_path("sourceApi") == ":source-api", "typesafe camelCase accessor");
+    CHECK(spinel::typesafe_accessor_to_project_path("core.common") == ":core:common", "typesafe nested accessor");
+
+    // 3. Full synthetic multi-module Gradle project loaded without Gradle
+    fs::path root = fs::temp_directory_path() / "spinel_test_native_proj";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "gradle");
+    fs::create_directories(root / "core" / "src" / "main" / "kotlin");
+    fs::create_directories(root / "app" / "src" / "main" / "kotlin");
+    {
+        std::ofstream f(root / "gradle" / "libs.versions.toml");
+        f << toml;
+    }
+    {
+        std::ofstream f(root / "settings.gradle.kts");
+        f << R"(
+dependencyResolutionManagement {
+    repositories {
+        mavenCentral()
+        google()
+        maven("https://www.jitpack.io")
+    }
+}
+rootProject.name = "DemoApp"
+val includeExtra = providers.gradleProperty("demo.extra").orNull == "true"
+if (includeExtra) {
+    include(":extra")
+} else {
+    include(":core", ":app")
+}
+)";
+    }
+    {
+        std::ofstream f(root / "core" / "build.gradle.kts");
+        f << R"(
+plugins {
+    kotlin("jvm")
+}
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_21)
+        freeCompilerArgs.add("-opt-in=kotlin.RequiresOptIn")
+    }
+}
+dependencies {
+    implementation(libs.jsoup)
+}
+)";
+    }
+    {
+        std::ofstream f(root / "app" / "build.gradle.kts");
+        f << R"(
+plugins {
+    kotlin("jvm")
+    id("application")
+}
+application {
+    mainClass = "demo.MainKt"
+}
+dependencies {
+    implementation(projects.core)
+    implementation(platform(libs.coil.bom))
+    implementation(libs.coil.core)
+    implementation(libs.bundles.okhttp)
+}
+)";
+    }
+    auto proj = spinel::load_gradle_project(root);
+    CHECK(proj.root_name == "DemoApp", "settings rootProject.name");
+    CHECK(proj.kotlin_version == "2.4.0", "kotlin version detected from TOML");
+    CHECK(proj.repos.size() == 3, "3 maven repos parsed");
+    CHECK(proj.modules.size() == 2 && proj.modules.count(":core") && proj.modules.count(":app"), "conditional include parsed");
+    const auto& core_m = proj.modules.at(":core");
+    CHECK(core_m.jvm_target == "21", "jvmTarget JVM_21 parsed");
+    CHECK(core_m.maven_deps.size() == 1 && core_m.maven_deps[0].coord() == "org.jsoup:jsoup:1.22.2", "core maven dep parsed");
+    const auto& app_m = proj.modules.at(":app");
+    CHECK(app_m.main_class == "demo.MainKt", "application mainClass parsed");
+    CHECK(app_m.project_deps.size() == 1 && app_m.project_deps[0] == ":core", "typesafe projects.core dep parsed");
+    CHECK(app_m.maven_deps.size() == 4, "platform + BOM lib + 2 bundle libs parsed");
+    CHECK(app_m.maven_deps[0].is_platform, "platform() flag preserved");
+
+    // 4. Explicit setSrcDirs/srcDir().exclude(), custom *Impl helper, and CopySpec parsing
+    fs::create_directories(root / "shared" / "src" / "main" / "kotlin");
+    fs::create_directories(root / "distmod" / "build" / "native-libs");
+    {
+        std::ofstream f(root / "distmod" / "build.gradle.kts");
+        f << R"(
+plugins {
+    id("org.jetbrains.kotlin.multiplatform")
+}
+kotlin {
+    jvm("desktop")
+    sourceSets {
+        val commonMain by getting {
+            kotlin {
+                val ex = arrayOf("SkipMe.kt")
+                srcDir(rootDir.resolve("shared/src/main/kotlin")).exclude(*ex)
+            }
+            dependencies {
+                desktopJarImpl(libs.jsoup, "aar")
+            }
+        }
+    }
+}
+tasks.register<Copy>("prepareRelease") {
+    from(layout.buildDirectory.dir("native-libs")) {
+        into("native")
+        include("*.dll")
+    }
+}
+)";
+    }
+    spinel::LoadedModule dm;
+    dm.path = ":distmod";
+    dm.dir = root / "distmod";
+    spinel::parse_build_script_into_module(spinel::pl_read_file(root / "distmod" / "build.gradle.kts"), root, proj.catalogs, dm);
+    CHECK(dm.kmp_jvm_target_name == "desktop", "jvm(\"desktop\") target name parsed");
+    CHECK(dm.explicit_source_roots.size() == 1 && dm.explicit_source_roots[0].excludes.size() == 1 &&
+          dm.explicit_source_roots[0].excludes[0] == "SkipMe.kt", "srcDir().exclude(*ex) parsed");
+    CHECK(dm.maven_deps.size() == 1 && dm.maven_deps[0].coord() == "org.jsoup:jsoup:1.22.2", "custom *Impl dep helper parsed");
+    CHECK(dm.copy_rules.size() == 1 && dm.copy_rules[0].into_rel == "native" &&
+          dm.copy_rules[0].includes.size() == 1 && dm.copy_rules[0].includes[0] == "*.dll", "CopySpec parsed");
+    fs::remove_all(root, ec);
+}
+
 int main() {
     test_json_parser();
     test_path_matching();
@@ -186,6 +367,8 @@ int main() {
     test_hash_and_manifest();
     test_custom_tasks();
     test_post_tasks_and_android_stubs_json();
+    test_resolve_spinel_home();
+    test_toml_and_project_loader();
     if (failures == 0) {
         std::cout << "[PASS] All spinel core tests passed!\n";
         return 0;

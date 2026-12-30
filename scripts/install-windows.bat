@@ -22,9 +22,10 @@ if %ERRORLEVEL% NEQ 0 (
 if exist "%DEST%\spinel.exe.old" del /F /Q "%DEST%\spinel.exe.old" >nul 2>&1
 copy /Y worker\SpinelWorker.java "%DEST%\worker\SpinelWorker.java" >nul
 copy /Y worker\AndroidStubResolver.java "%DEST%\worker\AndroidStubResolver.java" >nul
+copy /Y worker\MavenResolver.java "%DEST%\worker\MavenResolver.java" >nul
+copy /Y worker\CodegenRunner.java "%DEST%\worker\CodegenRunner.java" >nul
 copy /Y worker\SpinelTestRunner.java "%DEST%\worker\SpinelTestRunner.java" >nul
 if exist worker\*.class copy /Y worker\*.class "%DEST%\worker\" >nul
-copy /Y extractor\spinel-extract.gradle.kts "%DEST%\extractor\spinel-extract.gradle.kts" >nul
 popd
 
 powershell -NoProfile -Command "$p=[Environment]::GetEnvironmentVariable('Path','User'); if ($p -notlike '*%DEST%*') { [Environment]::SetEnvironmentVariable('Path', $p + ';%DEST%', 'User'); Write-Host 'Added %DEST% to User PATH (restart terminal to use).' } else { Write-Host '%DEST% already in User PATH.' }"

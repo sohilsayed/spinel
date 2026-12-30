@@ -80,7 +80,7 @@ java -Xmx1536m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:SoftRefLRUPolicyMSPe
 | `--jvm-target <ver>` | No | JVM bytecode target (default: `17`) |
 | `--dex <module>` | No | Run incremental per-class D8 + pre-dex cache + D8 merge on the specified module |
 | `--predex-deps` / `--no-predex-deps` | No | Enable (default with `--dex`) or disable automatic pre-dexing of third-party JARs & submodules |
-| `--cache-dir <dir>` | No | Shared pre-dex cache directory (default: `%LOCALAPPDATA%\spinel\dex-cache` on Windows, `~/.cache/spinel/dex-cache` on Unix) |
+| `--cache-dir <dir>` | No | Shared pre-dex cache directory (default: `$SPINEL_HOME/dex-cache`, else sibling `.spinel/dex-cache` next to `$GRADLE_USER_HOME`, else `~/.spinel/dex-cache`) |
 | `--dex-dir <dir>` | No | Directory of pre-dexed `classes*.dex` files to include directly in APK packaging (skips re-dexing) |
 | `--android-jar <jar>` | No | Path to `platforms/android-<api>/android.jar` (auto-detected from `ANDROID_HOME` if omitted) |
 | `--compile-sdk <int>` | No | Preferred `android-<N>` platform when auto-detecting `android.jar` |
