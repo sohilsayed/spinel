@@ -1,4 +1,5 @@
 #include "../src/android_tools.hpp"
+#include "../src/classpath.hpp"
 #include "../src/hash.hpp"
 #include "../src/project_loader.hpp"
 #include "../src/toml_parser.hpp"
@@ -359,6 +360,26 @@ tasks.register<Copy>("prepareRelease") {
     fs::remove_all(root, ec);
 }
 
+static void test_typed_classpath() {
+    spinel::TypedClasspath cp;
+    cp.add("/sdk/android.jar", spinel::CpKind::BootSdk, ":app");
+    cp.add("/out/source_api/R.jar", spinel::CpKind::ProjectR, ":source-api");
+    cp.add("/out/domain/classes.jar", spinel::CpKind::ProjectClasses, ":domain");
+    cp.add("/cache/okhttp-5.3.2.jar", spinel::CpKind::ExternalLib, "okhttp-5.3.2");
+    CHECK(!cp.has_own_r(":app"), "dependency ProjectR must not satisfy :app own R check");
+    cp.add("/out/app/R.jar", spinel::CpKind::OwnGeneratedR, ":app");
+    CHECK(cp.has_own_r(":app"), "OwnGeneratedR satisfies :app own R check");
+    auto dex = cp.dex_candidates();
+    CHECK(dex.size() == 2, "dex_candidates filters out BootSdk, ProjectR, and OwnGeneratedR");
+    CHECK(dex[0].kind == spinel::CpKind::ProjectClasses && dex[1].kind == spinel::CpKind::ExternalLib,
+          "dex_candidates preserves ProjectClasses and ExternalLib in order");
+    CHECK(spinel::artifact_key("/cache/foo-1.2.3-api.jar") == "foo-1.2.3", "artifact_key strips -api suffix");
+    spinel::LoadedProject lp;
+    CHECK(lp.non_transitive_r_class() == true, "non_transitive_r_class defaults to true (AGP 8+)");
+    lp.properties["android.nonTransitiveRClass"] = "false";
+    CHECK(lp.non_transitive_r_class() == false, "non_transitive_r_class honors gradle.properties=false");
+}
+
 int main() {
     test_json_parser();
     test_path_matching();
@@ -369,6 +390,7 @@ int main() {
     test_post_tasks_and_android_stubs_json();
     test_resolve_spinel_home();
     test_toml_and_project_loader();
+    test_typed_classpath();
     if (failures == 0) {
         std::cout << "[PASS] All spinel core tests passed!\n";
         return 0;

@@ -112,6 +112,14 @@ struct LoadedProject {
     std::vector<MavenRepo> repos;
     std::map<std::string, LoadedModule> modules;    // path -> module
     std::vector<fs::path> input_files;              // all parsed build/toml/prop files for staleness hashing
+
+    bool non_transitive_r_class() const {
+        auto it = properties.find("android.nonTransitiveRClass");
+        if (it == properties.end()) return true; // AGP 8+ default
+        std::string v = it->second;
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v != "false";
+    }
 };
 
 // --- Small string/file utilities ---

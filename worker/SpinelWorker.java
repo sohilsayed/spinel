@@ -1166,12 +1166,14 @@ public class SpinelWorker {
                                 if (inDir != null) rDirs.add(inDir);
                                 List<Path> rTxts = new ArrayList<>();
                                 List<Path> aarFiles = new ArrayList<>();
+                                boolean emitAarR = true;
                                 for (String a : extraArgs) {
                                     if (a.startsWith("RES_DIR=")) rDirs.add(Paths.get(a.substring(8)));
                                     else if (a.startsWith("R_TXT=")) rTxts.add(Paths.get(a.substring(6)));
                                     else if (a.startsWith("AAR=")) aarFiles.add(Paths.get(a.substring(4)));
+                                    else if (a.startsWith("EMIT_AAR_R=")) emitAarR = !a.substring(11).equals("0");
                                 }
-                                cr = CodegenRunner.runRClass(rDirs, rTxts, aarFiles, pkg, outCommon);
+                                cr = CodegenRunner.runRClass(rDirs, rTxts, aarFiles, pkg, outCommon, emitAarR);
                             } else {
                                 cr = new CodegenRunner.Result(1, "Unsupported or incomplete CODEGEN request: " + engine);
                             }

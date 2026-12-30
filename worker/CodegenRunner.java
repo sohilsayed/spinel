@@ -610,6 +610,10 @@ public final class CodegenRunner {
     // Scans res/ dirs + dependency AAR R.txt files in ~50 ms for compile-time R.class
     // -------------------------------------------------------------------------
     public static Result runRClass(List<Path> resDirs, List<Path> rTxtFiles, List<Path> aarFiles, String pkg, Path outJavaDir) {
+        return runRClass(resDirs, rTxtFiles, aarFiles, pkg, outJavaDir, true);
+    }
+
+    public static Result runRClass(List<Path> resDirs, List<Path> rTxtFiles, List<Path> aarFiles, String pkg, Path outJavaDir, boolean emitAarR) {
         if (pkg == null || pkg.isEmpty()) return new Result(1, "R_CLASS requires PKG=");
         try {
             // resType -> set of field names (int)
@@ -673,15 +677,17 @@ public final class CodegenRunner {
                     if (lines.isEmpty()) continue;
                     // Merge into main app/module R
                     parseRTxtLines(lines, intRes, styleableArrays);
-                    // Extract AAR package from AndroidManifest.xml
-                    java.util.zip.ZipEntry mEntry = zf.getEntry("AndroidManifest.xml");
-                    if (mEntry != null) {
-                        String mXml = new String(zf.getInputStream(mEntry).readAllBytes(), StandardCharsets.UTF_8);
-                        String aarPkg = extractManifestPackage(mXml);
-                        if (!aarPkg.isEmpty() && !aarPkg.equals(pkg)) {
-                            parseRTxtLines(lines,
-                                aarIntRes.computeIfAbsent(aarPkg, k -> new LinkedHashMap<>()),
-                                aarStyleables.computeIfAbsent(aarPkg, k -> new LinkedHashSet<>()));
+                    if (emitAarR) {
+                        // Extract AAR package from AndroidManifest.xml
+                        java.util.zip.ZipEntry mEntry = zf.getEntry("AndroidManifest.xml");
+                        if (mEntry != null) {
+                            String mXml = new String(zf.getInputStream(mEntry).readAllBytes(), StandardCharsets.UTF_8);
+                            String aarPkg = extractManifestPackage(mXml);
+                            if (!aarPkg.isEmpty() && !aarPkg.equals(pkg)) {
+                                parseRTxtLines(lines,
+                                    aarIntRes.computeIfAbsent(aarPkg, k -> new LinkedHashMap<>()),
+                                    aarStyleables.computeIfAbsent(aarPkg, k -> new LinkedHashSet<>()));
+                            }
                         }
                     }
                 } catch (Exception ignored) {}
