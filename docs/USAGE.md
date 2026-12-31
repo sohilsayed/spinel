@@ -1,136 +1,94 @@
-# Usage & CLI Reference
+# Usage
 
 ## Prerequisites
 
-- **C++17 compiler:** `g++` / `clang++` (Linux/macOS) or MSVC / MinGW-w64 (Windows), plus optional `cmake >= 3.16`.
-- **JDK 17+** (JDK 21 recommended; must match the JDK used by your project).
-- **Android SDK** (`platforms/android-<api>/android.jar` and `build-tools/<ver>/` containing `d8.jar`, `zipalign`, and `apksigner`).
-- **Kotlin BTA 2.4.0 JARs** (already cached in your local `~/.gradle/caches` if your project uses Kotlin 2.4.0, or downloadable from Maven Central):
-  - `kotlin-compiler-embeddable-2.4.0.jar` (~57.6 MB)
-  - `kotlin-build-tools-api-2.4.0.jar` (~0.30 MB)
-  - `kotlin-build-tools-impl-2.4.0.jar` (~3.01 MB)
-  - `kotlin-build-tools-cri-impl-2.4.0.jar` (~0.54 MB)
-  - Runtime JARs alongside BTA: `kotlin-stdlib-2.4.0.jar`, `kotlin-reflect-2.4.0.jar`, `kotlin-daemon-embeddable-2.4.0.jar`, `kotlin-script-runtime-2.4.0.jar`, and `kotlinx-coroutines-core-jvm-*.jar`
+- **C++17 compiler:** `g++` or `clang++` (Linux/macOS), MinGW-w64 `g++` or MSVC (Windows).
+- **JDK 17+** (`JAVA_HOME` set; `javac` required, `jlink` optional for bundled desktop JREs).
+- **Android SDK** (`ANDROID_HOME` or `local.properties` `sdk.dir`) for Android targets (`android.jar`, `build-tools` for `aapt2`/`aidl`/`zipalign`/`apksigner`, `platform-tools` for `adb`). Optional for pure JVM/KMP projects.
+- **CMake + Ninja** (optional, auto-detected from `PATH` or Android SDK `cmake/`) for native C/C++ builds.
 
-## 1. Building `spinel`
+## Building and Installing
 
-### Linux / macOS
 ```bash
-./scripts/build-unix.sh
+# Windows (-> %LOCALAPPDATA%\spinel\bin)
+scripts\install-windows.bat
+
+# Linux / macOS (-> ~/.local/bin)
+./scripts/install-unix.sh
 ```
-Or with CMake:
+
+Or build with CMake:
+
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
-javac -cp "<bta-jars>:<d8.jar>" worker/SpinelWorker.java
 ```
 
-### Windows (PowerShell / CMD)
-```bat
-scripts\build-windows.bat
-```
-Or with CMake + MSVC:
-```bat
-cmake -B build -G "Visual Studio 17 2022"
-cmake --build build --config Release
-```
-Note: On Windows, `spinel.cpp` links automatically against `ws2_32` via `CMakeLists.txt` (or `-lws2_32` under MinGW).
-
-## 2. Extracting `build-graph.json`
-
-Run the read-only Gradle init script once against your unmodified project:
+Verify the environment:
 
 ```bash
-cd /path/to/your-android-project
-./gradlew --no-configuration-cache --init-script /path/to/spinel/extractor/spinel-extract.gradle.kts exportSpinelGraph
+spinel doctor
 ```
 
-Re-run extraction only when you add/remove Gradle modules or change Maven dependencies in `build.gradle.kts` / `libs.versions.toml`. Routine Kotlin/Java edits do **not** require re-running Gradle.
+Spinel auto-compiles `worker/*.java` into `$SPINEL_HOME/worker-classes` and starts `SpinelWorker` automatically on first run.
 
-## 3. Starting the Persistent Worker
+## Commands
 
-Keep one `SpinelWorker` running in a terminal tab during your coding session:
+Run inside any existing Gradle project directory:
 
-### Linux / macOS
+| Command | Description |
+| :--- | :--- |
+| `spinel build [module]` | Incrementally compile a module and its transitive dependencies |
+| `spinel apk [module]` | Build, align, and sign a debug APK (defaults to `:app`) |
+| `spinel run [module]` | Build and launch an Android APK via `adb`, or run a JVM desktop `mainClass` |
+| `spinel package [module]` | Build and package a JVM/Compose desktop distribution (`lib-first/`, `lib/`, `native/`, `res/`, `jre/`, zip) |
+| `spinel test [module]` | Compile and run JUnit 4/5 unit tests |
+| `spinel check [module]` | Run in-process bytecode linkage check (`--prefix <pkg/>`) |
+| `spinel r8 [module]` | Run in-process R8 shrinking (`--r8-mode DEX\|CLASSFILE --pg-conf <file>`) |
+| `spinel watch [module]` | Watch source files and incrementally recompile on save |
+| `spinel tasks [module]` | List custom tasks from `spinel.tasks.json` |
+| `spinel clean [--all]` | Remove `build/spinel` (`--all` also clears Spinel's shared caches) |
+| `spinel doctor` | Check JDK, Android SDK, Kotlin BTA, CMake/Ninja, caches, and `PATH` |
+| `spinel status` | Check if `SpinelWorker` is running |
+| `spinel stop` | Shut down `SpinelWorker` |
+
+## Common Options
+
+| Option | Description |
+| :--- | :--- |
+| `--offline` | Use only local caches (`$GRADLE_USER_HOME`, `~/.m2`, `$SPINEL_HOME`) with zero network requests |
+| `-Pkey=value` | Pass Gradle project property overrides (used by conditional `settings.gradle.kts` / `build.gradle.kts`) |
+| `--variant <name>` | Target build variant / flavor (default: `debug`) |
+| `--out <dir>` | Explicit output directory (default: `<project>/build/spinel`) |
+| `--verbose` / `-v` | Show dependency resolution, codegen, and worker RPC details |
+| `--force` | Force repackaging even when inputs appear up-to-date |
+| `--no-zip` | Skip creating the `.zip` archive during `spinel package` |
+| `--strip-natives` | Strip non-host OS native binaries from packaged JARs |
+| `--jlink-modules <list>` | Comma-separated JDK modules for `jlink` (auto-read from `jlinkModules` if declared in build script) |
+| `--aapt2` / `--ndk` | Force incremental AAPT2 resource or NDK CMake compilation |
+| `--compress-dex` | Deflate `classes*.dex` in APKs (~35% smaller APK vs `STORED`) |
+| `--no-sign` | Skip APK signing |
+| `--filter <pattern>` | Filter unit tests in `spinel test` |
+| `--port <port>` | Worker TCP port (default: `19421`) |
+| `--worker-xmx <size>` | Override auto-tuned JVM heap size (e.g. `2048m`, `4g`) |
+| `--idle-timeout <sec>` | Worker idle auto-shutdown timeout in seconds (default: `1800`, `0` = never) |
+| `--backend-threads <n>` | Kotlin JVM IR backend threads (default: `1`) |
+| `--no-autostart` | Fail instead of auto-starting `SpinelWorker` |
+
+## Examples
+
 ```bash
-java -Xmx1536m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:SoftRefLRUPolicyMSPerMB=0 \
-  -cp "worker:/path/to/bta-jars/*:/path/to/android-sdk/build-tools/35.0.0/lib/d8.jar" \
-  SpinelWorker 19421
-```
+# Offline incremental Android build
+spinel build :app --offline
 
-### Windows (PowerShell)
-```powershell
-java -Xmx1536m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:SoftRefLRUPolicyMSPerMB=0 `
-  -cp "worker;C:\path\to\bta-jars\*;C:\Android\Sdk\build-tools\35.0.0\lib\d8.jar" `
-  SpinelWorker 19421
-```
+# Build, install, and launch Android debug APK
+spinel run :app
 
-> Tip: For a **cold clean compile** of a 1,500+ file Compose `:app` module, start the worker with `-Xmx3g` (or `-Xmx4g`) for the first build, then restart with `-Xmx1536m` for low-RAM warm incremental edits.
+# Offline desktop distribution without zipping
+spinel package :desktop:app -Pmy.desktop=true --no-zip --offline
 
-## 4. CLI Reference
+# Run a single test class
+spinel test :domain --filter ParserTest
 
-| Flag | Required | Description |
-| :--- | :--- | :--- |
-| `--graph <file>` | Yes (build) | Path to `build-graph.json` generated by the extractor |
-| `--out <dir>` | Yes (build) | Output directory for compiled `.class` files, IC caches, and `files.manifest` |
-| `--port <port>` | No | TCP port of `SpinelWorker` (default: `19421`) |
-| `--variant <name>` | No | Build variant to target (default: `debug`) |
-| `--module <path>` | No | Compile only a specific Gradle module (e.g. `:app`, `:domain`) |
-| `--deps` | No | With `--module`, also compile all transitive dependency modules in topological order |
-| `--apk <module>` | No | Shorthand for full debug APK build: compiles `<module>`, runs two-tier incremental D8 (`app-dex/` + cached `deps-dex/`), and auto-discovers `resources.ap_`, native `.so` libs + ABI, merged `assets/`, and default `--out-apk` from the module's `buildDir` |
-| `--jvm-target <ver>` | No | JVM bytecode target (default: `17`) |
-| `--dex <module>` | No | Run incremental per-class D8 + pre-dex cache + D8 merge on the specified module |
-| `--predex-deps` / `--no-predex-deps` | No | Enable (default with `--dex`) or disable automatic pre-dexing of third-party JARs & submodules |
-| `--cache-dir <dir>` | No | Shared pre-dex cache directory (default: `$SPINEL_HOME/dex-cache`, else sibling `.spinel/dex-cache` next to `$GRADLE_USER_HOME`, else `~/.spinel/dex-cache`) |
-| `--dex-dir <dir>` | No | Directory of pre-dexed `classes*.dex` files to include directly in APK packaging (skips re-dexing) |
-| `--android-jar <jar>` | No | Path to `platforms/android-<api>/android.jar` (auto-detected from `ANDROID_HOME` if omitted) |
-| `--compile-sdk <int>` | No | Preferred `android-<N>` platform when auto-detecting `android.jar` |
-| `--min-sdk <int>` | No | Android `minSdk` integer passed to D8 (default: `26`) |
-| `--apk-res <file>` | For APK | Compiled resource archive (`resources.ap_`) from AAPT2 / Gradle |
-| `--build-tools <dir>` | No | Path to Android SDK `build-tools/<version>` (auto-detected from `ANDROID_HOME` if omitted) |
-| `--keystore <jks>` | No | Signing keystore (auto-detects `~/.android/debug.keystore` if omitted; use `--no-sign` for unsigned APK) |
-| `--ks-pass <pass>` | No | Keystore password passed to `apksigner` (default: `pass:android`) |
-| `--key-pass <pass>` | No | Key password passed to `apksigner` (default: `pass:android`) |
-| `--out-apk <file>` | For APK | Output path for the final aligned and signed (or unsigned with `--no-sign`) `.apk` |
-| `--so-dir <dir>` | No (repeatable) | Directory containing native `.so` libraries for the target ABI |
-| `--assets-dir <dir>` | No (repeatable) | Directory of Android `assets/` files to include in the APK |
-| `--abi <name>` | No | Target ABI folder inside `lib/<abi>/` (default: `arm64-v8a`) |
-| `--install` | No | Run `adb install -r <out-apk>` after packaging |
-| `--worker-xmx <size>` | No | JVM `-Xmx` heap size when auto-starting `SpinelWorker` (default: `1536m`) |
-| `--idle-timeout <sec>` | No | Idle auto-shutdown timeout in seconds when auto-starting `SpinelWorker` (default: `1800`, `0` = never) |
-| `--bta-dir <dir>` | No | Directory containing Kotlin BTA JARs (auto-discovered from `GRADLE_USER_HOME` / `~/.gradle` if omitted) |
-| `--kotlin-version <ver>` | No | Kotlin BTA version to select from Gradle cache when auto-starting |
-| `--no-autostart` | No | Fail instead of auto-spawning `SpinelWorker` if not running |
-| `--status` | Standalone | Ping `SpinelWorker` on `--port` and report running status + Kotlin version |
-| `--shutdown` | Standalone | Gracefully shuts down the `SpinelWorker` on `--port` and exits |
-
-## 5. Common Workflows
-
-### Fast Incremental Compile Only (`:app`)
-```bash
-./spinel --graph build-graph.json --out ./out --port 19421 --module :app
-```
-
-### Full Debug APK Build (with Native `.so` + Assets + Pre-dexed DEX)
-```bash
-./spinel \
-  --graph build-graph.json \
-  --out ./out \
-  --port 19421 \
-  --module :app \
-  --dex :app \
-  --dex-dir ./pre-dexed \
-  --android-jar "$ANDROID_HOME/platforms/android-36/android.jar" \
-  --min-sdk 26 \
-  --apk-res ./resources.ap_ \
-  --build-tools "$ANDROID_HOME/build-tools/35.0.0" \
-  --keystore ~/.android/debug.keystore \
-  --so-dir ./native-libs/arm64-v8a \
-  --assets-dir ./app/src/main/assets \
-  --abi arm64-v8a \
-  --out-apk ./out/app-debug.apk
-```
-
-### Clean Shutdown
-```bash
-./spinel --shutdown --port 19421
+# Check desktop bytecode for stray android/* references
+spinel check :desktop:app --prefix android/
 ```
