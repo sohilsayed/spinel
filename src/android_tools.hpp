@@ -93,6 +93,7 @@ inline fs::path ensure_worker_compiled(
     fs::path maven_src = find_bundled_file(exe_dir, "worker/MavenResolver.java");
     fs::path codegen_src = find_bundled_file(exe_dir, "worker/CodegenRunner.java");
     fs::path taskrunner_src = find_bundled_file(exe_dir, "worker/GradleTaskRunner.java");
+    fs::path aarunpack_src = find_bundled_file(exe_dir, "worker/AarUnpacker.java");
     auto worker_uptodate = [&](const fs::path& dir) -> bool {
         fs::path cls = dir / "SpinelWorker.class";
         if (!fs::is_regular_file(cls)) return false;
@@ -100,6 +101,7 @@ inline fs::path ensure_worker_compiled(
         if (!maven_src.empty() && !fs::is_regular_file(dir / "MavenResolver.class")) return false;
         if (!codegen_src.empty() && !fs::is_regular_file(dir / "CodegenRunner.class")) return false;
         if (!taskrunner_src.empty() && !fs::is_regular_file(dir / "GradleTaskRunner.class")) return false;
+        if (!aarunpack_src.empty() && !fs::is_regular_file(dir / "AarUnpacker.class")) return false;
         std::error_code ec;
         auto cls_mt = fs::last_write_time(cls, ec);
         if (ec) return false;
@@ -119,6 +121,10 @@ inline fs::path ensure_worker_compiled(
         if (!taskrunner_src.empty()) {
             auto tcls_mt = fs::last_write_time(dir / "GradleTaskRunner.class", ec);
             if (ec || tcls_mt < fs::last_write_time(taskrunner_src, ec)) return false;
+        }
+        if (!aarunpack_src.empty()) {
+            auto acls_mt = fs::last_write_time(dir / "AarUnpacker.class", ec);
+            if (ec || acls_mt < fs::last_write_time(aarunpack_src, ec)) return false;
         }
         return true;
     };
@@ -152,6 +158,7 @@ inline fs::path ensure_worker_compiled(
     if (!maven_src.empty()) jc_args.push_back(maven_src.string());
     if (!codegen_src.empty()) jc_args.push_back(codegen_src.string());
     if (!taskrunner_src.empty()) jc_args.push_back(taskrunner_src.string());
+    if (!aarunpack_src.empty()) jc_args.push_back(aarunpack_src.string());
     int rc = run_process("javac", jc_args, false);
     if (rc != 0 || !fs::is_regular_file(cached_cls)) {
         std::cerr << "[spinel] ERROR: failed to auto-compile SpinelWorker.java (exit=" << rc << ")\n";

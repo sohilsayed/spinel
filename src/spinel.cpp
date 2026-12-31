@@ -1042,12 +1042,15 @@ int main(int argc, char** argv) {
             if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
         } else if (sub == "check") {
             run_check = true;
+            include_deps = true;
             if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
         } else if (sub == "r8") {
             run_r8 = true;
+            include_deps = true;
             if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
         } else if (sub == "package") {
             run_package = true;
+            include_deps = true;
             if (argc >= 3 && argv[2][0] != '-') { only_module = argv[2]; arg_start = 3; }
         } else if (sub == "apk") {
             auto_apk = true;
@@ -1093,7 +1096,13 @@ int main(int argc, char** argv) {
         else if (a == "--deps") include_deps = true;
         else if (a == "--install") do_install = true;
         else if (a == "--launch") do_launch = true;
-        else if (a.rfind("-P", 0) == 0) extra_gradle_props.push_back(a);
+        else if (a.rfind("-P", 0) == 0) {
+            // Rejoin PowerShell-split `-Pfoo` + `.bar=baz` arguments automatically
+            if (a.find('=') == std::string::npos && i + 1 < argc && argv[i + 1][0] == '.') {
+                a += argv[++i];
+            }
+            extra_gradle_props.push_back(a);
+        }
         else if (a == "--graph") { (void)next(); /* deprecated: native project loader only */ }
         else if (a == "--out") out_str = next();
         else if (a == "--variant") variant = next();
@@ -1400,16 +1409,35 @@ int main(int argc, char** argv) {
             m.source_dirs = lm.source_dirs;
             m.deps = lm.project_deps;
             m.build_dir = (lm.dir / "build").string();
+            m.stubs_output_jar = lm.stubs_output_jar;
+            m.stubs_shim_modules = lm.stubs_shim_modules;
+            // Wire configuration-filtered project deps (e.g. `project(":desktop:android-shims", configuration = "bridgeApiElements")`)
+            for (const auto& [dep_p, cfg_name] : lm.project_dep_configs) {
+                auto dmit = native_proj.modules.find(dep_p);
+                if (dmit == native_proj.modules.end()) continue;
+                auto cait = dmit->second.config_artifacts.find(cfg_name);
+                if (cait == dmit->second.config_artifacts.end()) continue;
+                FilteredJar fj;
+                fj.orig_path = "__cfg__" + dep_p + ":" + cfg_name;
+                fj.dep = dep_p;
+                fj.includes = cait->second.includes;
+                fj.excludes = cait->second.excludes;
+                m.classpath.push_back(fj.orig_path);
+                m.filtered_jars.push_back(std::move(fj));
+            }
 
-            // Enumerate live sources: honor explicit setSrcDirs/srcDir(...).exclude(...) when declared,
+            // Enumerate live sources: honor explicit setSrcDirs (replace) vs srcDir (additive),
             // otherwise use standard Gradle/KMP conventions.
             if (!lm.explicit_source_roots.empty()) {
-                m.source_dirs.clear();
+                if (lm.has_set_src_dirs) m.source_dirs.clear();
+                std::set<std::string> seen_src;
                 for (const auto& sr : lm.explicit_source_roots) {
                     std::error_code ec;
                     fs::path root_p(sr.dir);
                     if (!fs::is_directory(root_p, ec)) continue;
-                    if (sr.excludes.empty()) m.source_dirs.push_back(sr.dir);
+                    if (sr.excludes.empty() && std::find(m.source_dirs.begin(), m.source_dirs.end(), sr.dir) == m.source_dirs.end()) {
+                        m.source_dirs.push_back(sr.dir);
+                    }
                     for (const auto& e : fs::recursive_directory_iterator(root_p, ec)) {
                         if (ec || !e.is_regular_file(ec)) continue;
                         std::string p = e.path().string();
@@ -1422,9 +1450,27 @@ int main(int argc, char** argv) {
                             }
                             if (excluded) continue;
                         }
-                        m.sources.push_back(p);
-                        if (spinel::ends_with_ci(p, ".java")) m.java_sources.push_back(p);
-                        if (sr.is_common) m.common_sources.push_back(p);
+                        if (seen_src.insert(spinel::normalize_path_cmp(p)).second) {
+                            m.sources.push_back(p);
+                            if (spinel::ends_with_ci(p, ".java")) m.java_sources.push_back(p);
+                            if (sr.is_common) m.common_sources.push_back(p);
+                        }
+                    }
+                }
+                // When only additive `srcDir(...)` was used (no `setSrcDirs`), keep default target roots (e.g. src/jvmMain/java)
+                if (!lm.has_set_src_dirs) {
+                    for (const auto& sd : lm.source_dirs) {
+                        std::error_code ec;
+                        if (!fs::is_directory(sd, ec)) continue;
+                        for (const auto& e : fs::recursive_directory_iterator(sd, ec)) {
+                            if (ec || !e.is_regular_file(ec)) continue;
+                            std::string p = e.path().string();
+                            if (!spinel::ends_with_ci(p, ".kt") && !spinel::ends_with_ci(p, ".java")) continue;
+                            if (seen_src.insert(spinel::normalize_path_cmp(p)).second) {
+                                m.sources.push_back(p);
+                                if (spinel::ends_with_ci(p, ".java")) m.java_sources.push_back(p);
+                            }
+                        }
                     }
                 }
             } else {
@@ -1961,7 +2007,47 @@ int main(int argc, char** argv) {
                 if (k == "__CONFIG__") continue;
                 if (!curr_manifest.count(k)) removed.push_back(k);
             }
-            if (modified.empty() && removed.empty()) { skipped_cnt++; return 0; }
+            if (modified.empty() && removed.empty()) {
+                // Hydrate cached resolved Maven deps into mod_final_cp when a post-compile step (package/run/check/r8/apk) needs them
+                bool need_post_cp = run_package || do_launch || run_check || run_r8 || auto_apk || !dex_module.empty() || !out_apk.empty();
+                if (need_post_cp && native_proj.modules.count(mp)) {
+                    const auto& lm = native_proj.modules.at(mp);
+                    bool is_android_mod = lm.is_android_app() || lm.is_android_lib() || !lm.namespace_name.empty();
+                    fs::path lock_path = proj_state_dir / "locks" / (m.safe + "-compile.lock");
+                    std::ifstream lifs(lock_path);
+                    std::string line;
+                    if (lifs && std::getline(lifs, line)) {
+                        while (std::getline(lifs, line)) {
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            if (line.empty()) continue;
+                            std::string mapped_rf = line;
+                            bool is_aar = false;
+                            if (spinel::ends_with_ci(mapped_rf, ".aar") && fs::is_regular_file(mapped_rf)) {
+                                is_aar = true;
+                                fs::path aar_cache = default_cache_root() / "aar-cache";
+                                std::string akey = spinel::hash_str_hex((is_android_mod ? "r0|" : "r1|") + mapped_rf + "|" + file_stat_sig(mapped_rf));
+                                fs::path unpacked = aar_cache / (akey + ".jar");
+                                if (!fs::is_regular_file(unpacked) && require_worker()) {
+                                    std::lock_guard<std::mutex> lk(aar_mu);
+                                    fs::create_directories(aar_cache);
+                                    if (!fs::is_regular_file(unpacked)) {
+                                        std::vector<std::string> ureq = {"AAR=" + mapped_rf, "OUT=" + unpacked.string()};
+                                        if (!is_android_mod) ureq.push_back("SYNTH_R=1");
+                                        worker_rpc(port, "UNPACK_AAR", ureq, true);
+                                    }
+                                }
+                                if (fs::is_regular_file(unpacked)) mapped_rf = unpacked.string();
+                            }
+                            typed_cp.add(mapped_rf, is_aar ? spinel::CpKind::ExternalAar : spinel::CpKind::ExternalLib, artifact_key(line), true);
+                        }
+                        std::lock_guard<std::mutex> lk(cp_mu);
+                        mod_final_cp[mp] = typed_cp.to_paths();
+                        mod_typed_cp[mp] = typed_cp;
+                    }
+                }
+                skipped_cnt++;
+                return 0;
+            }
         }
         // If any .java source was deleted, force clean wipe so no orphaned .class files remain
         bool java_removed = false;
@@ -2031,13 +2117,14 @@ int main(int argc, char** argv) {
             if (!eff_deps.empty()) {
                 bool is_android_mod = lm.is_android_app() || lm.is_android_lib() || !lm.namespace_name.empty();
                 std::vector<std::string> key_parts = {
-                    "v7",
+                    "v8",
                     is_android_mod ? "android" : "jvm",
                     offline ? "offline" : "online"
                 };
                 for (const auto& r : native_proj.repos) key_parts.push_back(r.url);
+                for (const auto& ex : lm.global_excludes) key_parts.push_back("EXCL:" + ex);
                 for (const auto& d : eff_deps) {
-                    key_parts.push_back(d.config + ":" + (d.is_platform ? "BOM:" : "DEP:") + d.coord());
+                    key_parts.push_back(d.config + ":" + (d.is_platform ? "BOM:" : "DEP:") + d.wire_spec());
                 }
                 std::string lock_key = spinel::hash_vec_hex(key_parts);
                 fs::path lock_path = proj_state_dir / "locks" / (m.safe + "-compile.lock");
@@ -2052,8 +2139,11 @@ int main(int argc, char** argv) {
                     for (const auto& r : native_proj.repos) {
                         if (!r.url.empty()) rreq.push_back("REPO=" + r.url);
                     }
+                    for (const auto& ex : lm.global_excludes) {
+                        rreq.push_back("EXCL=" + ex);
+                    }
                     for (const auto& d : eff_deps) {
-                        rreq.push_back((d.is_platform ? "BOM=" : "DEP=") + d.coord());
+                        rreq.push_back((d.is_platform ? "BOM=" : "DEP=") + d.wire_spec());
                     }
                     RpcResult rr = worker_rpc(port, "RESOLVE_DEPS", rreq, !verbose);
                     if (rr.code == 0 && !rr.files.empty()) {
@@ -2072,13 +2162,15 @@ int main(int argc, char** argv) {
                         is_aar = true;
                         resolved_aars.push_back(mapped_rf);
                         fs::path aar_cache = default_cache_root() / "aar-cache";
-                        std::string akey = spinel::hash_str_hex(mapped_rf + "|" + file_stat_sig(mapped_rf));
+                        std::string akey = spinel::hash_str_hex((is_android_mod ? "r0|" : "r1|") + mapped_rf + "|" + file_stat_sig(mapped_rf));
                         fs::path unpacked = aar_cache / (akey + ".jar");
                         {
                             std::lock_guard<std::mutex> lk(aar_mu);
                             fs::create_directories(aar_cache);
                             if (!fs::is_regular_file(unpacked) && require_worker()) {
-                                worker_rpc(port, "UNPACK_AAR", {"AAR=" + mapped_rf, "OUT=" + unpacked.string()}, true);
+                                std::vector<std::string> ureq = {"AAR=" + mapped_rf, "OUT=" + unpacked.string()};
+                                if (!is_android_mod) ureq.push_back("SYNTH_R=1");
+                                worker_rpc(port, "UNPACK_AAR", ureq, true);
                             }
                         }
                         if (fs::is_regular_file(unpacked)) mapped_rf = unpacked.string();
@@ -3815,8 +3907,18 @@ int main(int argc, char** argv) {
                 add_cls_dir(fs::path(e));
             }
         }
-        // Rebuild app-classes.jar whenever any input class/resource is newer than the target JAR (not just compiled_cnt > 0!)
-        bool need_app_jar = force_repackage || inputs_newer_than_file(pkg_cls_dirs, dist_dir / "lib-first" / "app-classes.jar");
+        // Rebuild app-classes.jar whenever inputs are newer OR the set of packaged module dirs changed
+        std::vector<std::string> cls_dir_list;
+        for (const auto& d : pkg_cls_dirs) cls_dir_list.push_back(d.string());
+        std::string cls_dirs_sig = spinel::hash_vec_hex(cls_dir_list);
+        fs::path app_jar_sig_file = dist_dir / "lib-first" / ".app-classes.sig";
+        bool cls_set_changed = true;
+        if (fs::is_regular_file(app_jar_sig_file)) {
+            std::ifstream sifs(app_jar_sig_file);
+            std::string prev_s;
+            if (std::getline(sifs, prev_s) && prev_s == cls_dirs_sig) cls_set_changed = false;
+        }
+        bool need_app_jar = force_repackage || cls_set_changed || inputs_newer_than_file(pkg_cls_dirs, dist_dir / "lib-first" / "app-classes.jar");
         if (need_app_jar) {
             for (const auto& d : pkg_cls_dirs) req.push_back("CLASSES=" + d.string());
         }
@@ -3853,6 +3955,12 @@ int main(int argc, char** argv) {
             }
         }
         RpcResult pr = worker_rpc(port, "PACKAGE_DESKTOP", req);
+        if (pr.code == 0 && need_app_jar) {
+            std::error_code sec;
+            fs::create_directories(app_jar_sig_file.parent_path(), sec);
+            std::ofstream sofs(app_jar_sig_file, std::ios::trunc);
+            sofs << cls_dirs_sig << "\n";
+        }
         if (verbose) {
             std::cout << "[spinel] PACKAGE_DESKTOP (" << (no_zip ? dist_dir.string() : zip_out.string()) << ") " << pr.header_line << "\n";
         } else {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dsl_helpers.hpp"
 #include "hash.hpp"
 #include "toml_parser.hpp"
 
@@ -24,10 +25,21 @@ struct MavenDep {
     std::string version;  // empty if BOM-managed
     bool is_platform = false;
     bool is_enforced_platform = false;
+    bool transitive = true;
+    std::string ext;      // optional explicit extension: "aar" | "jar"
+    std::vector<std::string> excludes; // "group:module" / "group:*"
     std::string raw;
 
     std::string coord() const {
         return version.empty() ? (group + ":" + artifact) : (group + ":" + artifact + ":" + version);
+    }
+
+    std::string wire_spec() const {
+        std::string s = coord();
+        if (!ext.empty()) s += "@" + ext;
+        if (!transitive) s += ";notrans";
+        for (const auto& ex : excludes) s += ";excl=" + ex;
+        return s;
     }
 };
 
@@ -47,6 +59,12 @@ struct CopyRule {
     std::string task_name;
     std::string from_path;
     std::string into_rel;
+    std::vector<std::string> includes;
+    std::vector<std::string> excludes;
+};
+
+struct ConfigArtifactSpec {
+    std::string config_name;
     std::vector<std::string> includes;
     std::vector<std::string> excludes;
 };
@@ -71,10 +89,16 @@ struct LoadedModule {
     std::vector<std::string> project_deps;        // ":other"
     std::vector<std::string> api_project_deps;    // ":other" declared via api(...)
     std::vector<std::string> test_project_deps;
+    std::map<std::string, std::string> project_dep_configs; // dep_path -> configuration name (e.g. "bridgeApiElements")
+    std::map<std::string, ConfigArtifactSpec> config_artifacts; // exported configuration -> Jar include/exclude rules
+    std::string stubs_output_jar;                 // from ResolveAndroidStubsTask if present
+    std::vector<std::string> stubs_shim_modules;  // shim modules grafted against android.jar
     std::vector<MavenDep> maven_deps;
+    std::vector<std::string> global_excludes; // from configurations.named("*CompileClasspath") { exclude(...) }
     std::vector<std::string> source_dirs;
     std::vector<std::string> common_source_dirs;
     std::vector<SourceRootSpec> explicit_source_roots; // from setSrcDirs / srcDir(...).exclude(...)
+    bool has_set_src_dirs = false;                     // true only when setSrcDirs(...) replaces default roots
     std::vector<std::string> test_source_dirs;
     std::vector<std::string> res_dirs;
     std::vector<std::string> assets_dirs;
@@ -656,7 +680,11 @@ inline void resolve_dependency_expr(
     std::vector<std::string>& proj_deps,
     std::vector<std::string>& api_proj_deps,
     std::vector<std::string>& test_proj_deps,
-    std::vector<MavenDep>& maven_deps
+    std::vector<MavenDep>& maven_deps,
+    std::map<std::string, std::string>* proj_dep_configs = nullptr,
+    bool transitive = true,
+    const std::string& forced_ext = "",
+    const std::vector<std::string>& excludes = {}
 ) {
     std::string expr = pl_trim(raw_expr);
     if (expr.empty()) return;
@@ -692,7 +720,7 @@ inline void resolve_dependency_expr(
         }
     }
 
-    // 1. project(":foo")
+    // 1. project(":foo") or project(":foo", configuration = "bridgeApiElements")
     if (expr.rfind("project(", 0) == 0) {
         auto qs = extract_quoted_strings(expr);
         if (!qs.empty()) {
@@ -702,6 +730,9 @@ inline void resolve_dependency_expr(
             if (std::find(dst.begin(), dst.end(), p) == dst.end()) dst.push_back(p);
             if (!is_test_cfg && is_api_cfg && std::find(api_proj_deps.begin(), api_proj_deps.end(), p) == api_proj_deps.end()) {
                 api_proj_deps.push_back(p);
+            }
+            if (!is_test_cfg && proj_dep_configs != nullptr && expr.find("configuration") != std::string::npos && qs.size() >= 2) {
+                (*proj_dep_configs)[p] = qs[1];
             }
         }
         return;
@@ -726,7 +757,7 @@ inline void resolve_dependency_expr(
         return;
     }
 
-    // 3. String literal Maven coordinate: "group:artifact:version"
+    // 3. String literal Maven coordinate: "group:artifact:version[@ext]"
     if (expr.front() == '"' || expr.front() == '\'') {
         auto qs = extract_quoted_strings(expr);
         if (!qs.empty()) {
@@ -734,8 +765,13 @@ inline void resolve_dependency_expr(
             d.config = cfg;
             d.is_platform = is_platform;
             d.is_enforced_platform = is_enforced;
+            d.transitive = transitive;
+            d.excludes = excludes;
             d.raw = qs[0];
-            if (split_maven_coord(qs[0], d.group, d.artifact, d.version)) {
+            std::string clean_coord, parsed_ext;
+            split_maven_at_ext(qs[0], clean_coord, parsed_ext);
+            d.ext = !forced_ext.empty() ? forced_ext : parsed_ext;
+            if (split_maven_coord(clean_coord, d.group, d.artifact, d.version)) {
                 maven_deps.push_back(std::move(d));
             }
         }
@@ -749,15 +785,12 @@ inline void resolve_dependency_expr(
         auto cit = catalogs.find(cat_name);
         if (cit != catalogs.end()) {
             std::string rest = expr.substr(dot + 1);
-            size_t stop = rest.find_first_of(" \t),{");
-            if (stop != std::string::npos) rest.resize(stop);
-            // Strip `.get()` or `.asProvider()`
             for (const char* suf_c : {".asProvider()", ".get()"}) {
-                std::string suf(suf_c);
-                if (rest.size() > suf.size() && rest.compare(rest.size() - suf.size(), suf.size(), suf) == 0) {
-                    rest.resize(rest.size() - suf.size());
-                }
+                size_t sp = rest.find(suf_c);
+                if (sp != std::string::npos) { rest.resize(sp); break; }
             }
+            size_t stop = rest.find_first_of(" \t(),{");
+            if (stop != std::string::npos) rest.resize(stop);
             const VersionCatalog& cat = cit->second;
             if (rest.rfind("bundles.", 0) == 0) {
                 std::string bkey = normalize_catalog_alias(rest.substr(8));
@@ -773,6 +806,9 @@ inline void resolve_dependency_expr(
                             d.version = lit->second.version;
                             d.is_platform = is_platform;
                             d.is_enforced_platform = is_enforced;
+                            d.transitive = transitive;
+                            d.ext = forced_ext;
+                            d.excludes = excludes;
                             d.raw = cat_name + "." + lib_alias;
                             maven_deps.push_back(std::move(d));
                         }
@@ -790,6 +826,9 @@ inline void resolve_dependency_expr(
                 d.version = lit->second.version;
                 d.is_platform = is_platform;
                 d.is_enforced_platform = is_enforced;
+                d.transitive = transitive;
+                d.ext = forced_ext;
+                d.excludes = excludes;
                 d.raw = expr;
                 maven_deps.push_back(std::move(d));
             }
@@ -926,6 +965,7 @@ inline void parse_dependencies_block(
     const std::string& body,
     const std::map<std::string, VersionCatalog>& catalogs,
     const std::map<std::string, std::string>& str_vars,
+    const std::map<std::string, DepHelperSpec>& dep_helpers,
     LoadedModule& mod
 ) {
     static const std::vector<std::string> configs = {
@@ -934,52 +974,91 @@ inline void parse_dependencies_block(
         "debugImplementation", "debugRuntimeOnly", "debugCompileOnly",
         "coreLibraryDesugaring", "ksp", "kapt"
     };
-    std::istringstream iss(body);
-    std::string line;
-    while (std::getline(iss, line)) {
-        std::string t = pl_trim(line);
-        if (t.empty()) continue;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t nl = body.find('\n', pos);
+        size_t line_end = (nl == std::string::npos) ? body.size() : nl;
+        std::string raw_line = body.substr(pos, line_end - pos);
+        size_t lead_ws = 0;
+        while (lead_ws < raw_line.size() && std::isspace(static_cast<unsigned char>(raw_line[lead_ws]))) ++lead_ws;
+        std::string t = pl_trim(raw_line);
+        size_t next_pos = (nl == std::string::npos) ? body.size() : (nl + 1);
+        if (t.empty()) { pos = next_pos; continue; }
+
         bool matched = false;
         for (const auto& cfg : configs) {
             if (t.rfind(cfg, 0) != 0) continue;
             if (t.size() == cfg.size()) continue;
             char after = t[cfg.size()];
             if (after == '(') {
-                size_t close = find_matching_delim(t, cfg.size(), '(', ')');
-                if (close != std::string::npos) {
-                    std::string arg = pl_interpolate_vars(t.substr(cfg.size() + 1, close - cfg.size() - 1), str_vars);
-                    resolve_dependency_expr(cfg, arg, catalogs, mod.project_deps, mod.api_project_deps, mod.test_project_deps, mod.maven_deps);
+                size_t abs_lp = pos + lead_ws + cfg.size();
+                size_t abs_rp = find_matching_delim(body, abs_lp, '(', ')');
+                if (abs_rp != std::string::npos) {
+                    std::string arg = pl_interpolate_vars(body.substr(abs_lp + 1, abs_rp - abs_lp - 1), str_vars);
+                    bool transitive = true;
+                    std::vector<std::string> excludes;
+                    size_t blk = abs_rp + 1;
+                    while (blk < body.size() && (body[blk] == ' ' || body[blk] == '\t')) ++blk;
+                    if (blk < body.size() && body[blk] == '{') {
+                        size_t rblk = find_matching_delim(body, blk, '{', '}');
+                        if (rblk != std::string::npos) {
+                            parse_dep_config_block(body.substr(blk + 1, rblk - blk - 1), transitive, excludes);
+                            next_pos = rblk + 1;
+                        }
+                    } else if (abs_rp >= next_pos) {
+                        next_pos = abs_rp + 1;
+                    }
+                    resolve_dependency_expr(cfg, arg, catalogs, mod.project_deps, mod.api_project_deps,
+                                            mod.test_project_deps, mod.maven_deps, &mod.project_dep_configs,
+                                            transitive, "", excludes);
                 }
                 matched = true;
                 break;
             } else if (after == ' ' || after == '\t') {
                 std::string arg = pl_interpolate_vars(pl_trim(t.substr(cfg.size() + 1)), str_vars);
-                resolve_dependency_expr(cfg, arg, catalogs, mod.project_deps, mod.api_project_deps, mod.test_project_deps, mod.maven_deps);
+                resolve_dependency_expr(cfg, arg, catalogs, mod.project_deps, mod.api_project_deps,
+                                        mod.test_project_deps, mod.maven_deps, &mod.project_dep_configs);
                 matched = true;
                 break;
             }
         }
-        // Generic custom dependency helper calls: e.g. desktopJarImpl(catalog.ref, "aar") / *CompileOnly(...) / *Api(...)
+        // Custom dependency helpers (learned dynamically from buildSrc / includeBuild, plus suffix fallback)
         if (!matched) {
             size_t lp = t.find('(');
             if (lp != std::string::npos && lp > 3) {
                 std::string fn = pl_trim(t.substr(0, lp));
                 std::string mapped_cfg;
-                if (fn.size() > 4 && fn.compare(fn.size() - 4, 4, "Impl") == 0) mapped_cfg = "implementation";
-                else if (fn.size() > 11 && fn.compare(fn.size() - 11, 11, "CompileOnly") == 0) mapped_cfg = "compileOnly";
-                else if (fn.size() > 11 && fn.compare(fn.size() - 11, 11, "RuntimeOnly") == 0) mapped_cfg = "runtimeOnly";
-                else if (fn.size() > 3 && fn.compare(fn.size() - 3, 3, "Api") == 0) mapped_cfg = "api";
+                bool helper_transitive = true;
+                std::string helper_ext;
+                auto hit = dep_helpers.find(fn);
+                if (hit != dep_helpers.end()) {
+                    mapped_cfg = hit->second.mapped_config;
+                    helper_transitive = hit->second.transitive;
+                    helper_ext = hit->second.default_ext;
+                } else {
+                    if (fn.size() > 4 && fn.compare(fn.size() - 4, 4, "Impl") == 0) mapped_cfg = "implementation";
+                    else if (fn.size() > 11 && fn.compare(fn.size() - 11, 11, "CompileOnly") == 0) mapped_cfg = "compileOnly";
+                    else if (fn.size() > 11 && fn.compare(fn.size() - 11, 11, "RuntimeOnly") == 0) mapped_cfg = "runtimeOnly";
+                    else if (fn.size() > 3 && fn.compare(fn.size() - 3, 3, "Api") == 0) mapped_cfg = "api";
+                }
                 if (!mapped_cfg.empty()) {
                     size_t rp = find_matching_delim(t, lp, '(', ')');
                     if (rp != std::string::npos) {
                         std::string inner = t.substr(lp + 1, rp - lp - 1);
                         size_t comma = inner.find(',');
                         std::string first_arg = pl_interpolate_vars(pl_trim(comma == std::string::npos ? inner : inner.substr(0, comma)), str_vars);
-                        resolve_dependency_expr(mapped_cfg, first_arg, catalogs, mod.project_deps, mod.api_project_deps, mod.test_project_deps, mod.maven_deps);
+                        if (comma != std::string::npos) {
+                            auto eqs = extract_quoted_strings(inner.substr(comma + 1));
+                            if (!eqs.empty() && (eqs[0] == "aar" || eqs[0] == "jar")) helper_ext = eqs[0];
+                        }
+                        resolve_dependency_expr(mapped_cfg, first_arg, catalogs, mod.project_deps, mod.api_project_deps,
+                                                mod.test_project_deps, mod.maven_deps, &mod.project_dep_configs,
+                                                helper_transitive, helper_ext);
                     }
                 }
             }
         }
+        pos = next_pos;
     }
 }
 
@@ -1010,6 +1089,7 @@ inline void parse_kotlin_source_block(
 
     // 1. setSrcDirs(listOf(...))
     for (const auto& arg : extract_call_args(body, "setSrcDirs", true)) {
+        mod.has_set_src_dirs = true;
         auto largs = extract_call_args(arg, "listOf");
         std::string items_str = largs.empty() ? arg : largs[0];
         // Split top-level commas respecting parens & quotes
@@ -1086,62 +1166,107 @@ inline void parse_copy_tasks(
     const fs::path& root_dir,
     const fs::path& mod_dir,
     const std::map<std::string, fs::path>& path_vars,
+    const std::map<std::string, std::vector<std::string>>& list_vars,
     LoadedModule& mod
 ) {
-    // Match `tasks.register<Copy>("name") { ... }` or `register<Copy>("name") { ... }`
-    size_t pos = 0;
-    while ((pos = src.find("register<Copy>", pos)) != std::string::npos) {
-        size_t lp = src.find('(', pos + 14);
-        if (lp == std::string::npos) break;
-        size_t rp = find_matching_delim(src, lp, '(', ')');
-        if (rp == std::string::npos) break;
-        auto qs = extract_quoted_strings(src.substr(lp + 1, rp - lp - 1));
-        size_t lb = src.find('{', rp + 1);
-        if (lb == std::string::npos) break;
-        size_t rb = find_matching_delim(src, lb, '{', '}');
-        if (rb == std::string::npos) break;
-        std::string tname = qs.empty() ? "copy" : qs[0];
-        std::string body = src.substr(lb + 1, rb - lb - 1);
+    // Match `tasks.register<Copy>("name") { ... }` and `tasks.register<Sync>("name") { ... }`
+    for (const std::string& marker : {std::string("register<Copy>"), std::string("register<Sync>")}) {
+        size_t pos = 0;
+        while ((pos = src.find(marker, pos)) != std::string::npos) {
+            size_t lp = src.find('(', pos + marker.size());
+            if (lp == std::string::npos) break;
+            size_t rp = find_matching_delim(src, lp, '(', ')');
+            if (rp == std::string::npos) break;
+            auto qs = extract_quoted_strings(src.substr(lp + 1, rp - lp - 1));
+            size_t lb = src.find('{', rp + 1);
+            if (lb == std::string::npos) break;
+            size_t rb = find_matching_delim(src, lb, '{', '}');
+            if (rb == std::string::npos) break;
+            std::string tname = qs.empty() ? "copy" : qs[0];
+            std::string body = src.substr(lb + 1, rb - lb - 1);
 
-        // Scan `from(...) { into(...); include(...); exclude(...) }`
-        size_t fpos = 0;
-        while ((fpos = body.find("from(", fpos)) != std::string::npos) {
-            bool left_ok = (fpos == 0) || (!std::isalnum(static_cast<unsigned char>(body[fpos - 1])) && body[fpos - 1] != '_' && body[fpos - 1] != '.');
-            if (!left_ok) { fpos += 5; continue; }
-            size_t frp = find_matching_delim(body, fpos + 4, '(', ')');
-            if (frp == std::string::npos) break;
-            std::string from_expr = body.substr(fpos + 5, frp - (fpos + 5));
-            fs::path from_p = resolve_dsl_path_expr(from_expr, root_dir, mod_dir, path_vars);
-            size_t blk_s = frp + 1;
-            while (blk_s < body.size() && std::isspace(static_cast<unsigned char>(body[blk_s]))) ++blk_s;
-            CopyRule rule;
-            rule.task_name = tname;
-            rule.from_path = from_p.string();
-            if (blk_s < body.size() && body[blk_s] == '{') {
-                size_t blk_e = find_matching_delim(body, blk_s, '{', '}');
-                if (blk_e != std::string::npos) {
-                    std::string fb = body.substr(blk_s + 1, blk_e - blk_s - 1);
-                    auto intos = extract_call_args(fb, "into");
-                    if (!intos.empty()) {
-                        auto iqs = extract_quoted_strings(intos[0]);
-                        if (!iqs.empty()) rule.into_rel = iqs[0];
+            // Detect `for (dir in resDirs)` loop variables referencing list_vars
+            std::map<std::string, std::vector<fs::path>> loop_var_paths;
+            size_t forp = 0;
+            while ((forp = body.find("for", forp)) != std::string::npos) {
+                bool lok = (forp == 0) || (!std::isalnum(static_cast<unsigned char>(body[forp - 1])) && body[forp - 1] != '_');
+                size_t flp = forp + 3;
+                while (flp < body.size() && (body[flp] == ' ' || body[flp] == '\t')) ++flp;
+                if (lok && flp < body.size() && body[flp] == '(') {
+                    size_t frp = find_matching_delim(body, flp, '(', ')');
+                    if (frp != std::string::npos) {
+                        std::string hdr = body.substr(flp + 1, frp - flp - 1);
+                        size_t in_pos = hdr.find(" in ");
+                        if (in_pos != std::string::npos) {
+                            std::string ivar = pl_trim(hdr.substr(0, in_pos));
+                            std::string lvar = pl_trim(hdr.substr(in_pos + 4));
+                            auto lit = list_vars.find(lvar);
+                            if (lit != list_vars.end()) {
+                                for (const auto& rel : lit->second) {
+                                    fs::path cand = fs::path(rel).is_absolute() ? fs::path(rel) : (root_dir / rel);
+                                    cand.make_preferred();
+                                    loop_var_paths[ivar].push_back(cand);
+                                }
+                            }
+                        }
+                        forp = frp + 1;
+                        continue;
                     }
-                    for (const auto& inc : extract_call_args(fb, "include")) {
-                        for (const auto& q : extract_quoted_strings(inc)) rule.includes.push_back(q);
+                }
+                forp += 3;
+            }
+
+            // Scan `from(...) { into(...); include(...); exclude(...) }`
+            size_t fpos = 0;
+            while ((fpos = body.find("from(", fpos)) != std::string::npos) {
+                bool left_ok = (fpos == 0) || (!std::isalnum(static_cast<unsigned char>(body[fpos - 1])) && body[fpos - 1] != '_' && body[fpos - 1] != '.');
+                if (!left_ok) { fpos += 5; continue; }
+                size_t frp = find_matching_delim(body, fpos + 4, '(', ')');
+                if (frp == std::string::npos) break;
+                std::string from_expr = pl_trim(body.substr(fpos + 5, frp - (fpos + 5)));
+                std::vector<fs::path> from_paths;
+                if (auto lvit = loop_var_paths.find(from_expr); lvit != loop_var_paths.end()) {
+                    from_paths = lvit->second;
+                } else {
+                    fs::path fp = resolve_dsl_path_expr(from_expr, root_dir, mod_dir, path_vars);
+                    if (!fp.empty()) from_paths.push_back(fp);
+                }
+                size_t blk_s = frp + 1;
+                while (blk_s < body.size() && std::isspace(static_cast<unsigned char>(body[blk_s]))) ++blk_s;
+                CopyRule base_rule;
+                base_rule.task_name = tname;
+                if (blk_s < body.size() && body[blk_s] == '{') {
+                    size_t blk_e = find_matching_delim(body, blk_s, '{', '}');
+                    if (blk_e != std::string::npos) {
+                        std::string fb = body.substr(blk_s + 1, blk_e - blk_s - 1);
+                        auto intos = extract_call_args(fb, "into");
+                        if (!intos.empty()) {
+                            auto iqs = extract_quoted_strings(intos[0]);
+                            if (!iqs.empty()) base_rule.into_rel = iqs[0];
+                        }
+                        for (const auto& inc : extract_call_args(fb, "include")) {
+                            for (const auto& q : extract_quoted_strings(inc)) base_rule.includes.push_back(q);
+                        }
+                        for (const auto& exc : extract_call_args(fb, "exclude")) {
+                            for (const auto& q : extract_quoted_strings(exc)) base_rule.excludes.push_back(q);
+                        }
+                        fpos = blk_e + 1;
+                    } else {
+                        fpos = frp + 1;
                     }
-                    for (const auto& exc : extract_call_args(fb, "exclude")) {
-                        for (const auto& q : extract_quoted_strings(exc)) rule.excludes.push_back(q);
-                    }
-                    fpos = blk_e + 1;
                 } else {
                     fpos = frp + 1;
                 }
-            } else {
-                fpos = frp + 1;
+                // Skip JAR-packaging rules (`app`, `lib`, `lib-first`) handled by Spinel's PACKAGE_DESKTOP
+                if (base_rule.into_rel == "app" || base_rule.into_rel == "lib" || base_rule.into_rel == "lib-first") continue;
+                for (const auto& fp : from_paths) {
+                    CopyRule rule = base_rule;
+                    rule.from_path = fp.string();
+                    mod.copy_rules.push_back(std::move(rule));
+                }
             }
-            if (!rule.from_path.empty()) mod.copy_rules.push_back(std::move(rule));
+            pos = rb + 1;
         }
-        pos = rb + 1;
     }
 }
 
@@ -1149,7 +1274,8 @@ inline void parse_build_script_into_module(
     const std::string& raw_src,
     const fs::path& root_dir,
     const std::map<std::string, VersionCatalog>& catalogs,
-    LoadedModule& mod
+    LoadedModule& mod,
+    const std::map<std::string, DepHelperSpec>& dep_helpers = {}
 ) {
     std::string src = pl_strip_comments(raw_src);
 
@@ -1193,6 +1319,8 @@ inline void parse_build_script_into_module(
                 } else if (rhs_line.find(".resolve(") != std::string::npos || rhs_line.find("buildDirectory") != std::string::npos) {
                     fs::path p = resolve_dsl_path_expr(rhs_line, root_dir, mod.dir, path_vars);
                     if (!p.empty()) path_vars[vname] = p;
+                } else {
+                    try_bind_catalog_val(vname, rhs_line, catalogs, str_vars);
                 }
             }
             vp = name_e;
@@ -1393,6 +1521,9 @@ inline void parse_build_script_into_module(
     for (const auto& blk : extract_blocks(src, "application")) {
         if (mod.main_class.empty()) mod.main_class = find_string_assign(blk, "mainClass");
     }
+    if (mod.main_class.empty()) {
+        mod.main_class = find_string_assign(src, "mainClass");
+    }
     // 4. kotlin / compilerOptions / kotlinOptions
     for (const auto& blk : extract_blocks(src, "compilerOptions")) {
         if (mod.jvm_target.empty()) {
@@ -1493,14 +1624,97 @@ inline void parse_build_script_into_module(
     }
     // 6. dependencies { ... } (includes top-level and sourceSets.*.dependencies blocks)
     for (const auto& dblk : extract_blocks(src, "dependencies")) {
-        parse_dependencies_block(dblk, catalogs, str_vars, mod);
+        parse_dependencies_block(dblk, catalogs, str_vars, dep_helpers, mod);
     }
-    // 7. Copy tasks (e.g. prepareRelease) for dynamic `spinel package`
-    parse_copy_tasks(src, root_dir, mod.dir, path_vars, mod);
+    // 6b. configurations.named("*CompileClasspath") { exclude(...) }
+    {
+        size_t cp = 0;
+        while ((cp = src.find("configurations.named(", cp)) != std::string::npos) {
+            size_t lp = cp + 20;
+            size_t rp = find_matching_delim(src, lp, '(', ')');
+            if (rp == std::string::npos) break;
+            auto nqs = extract_quoted_strings(src.substr(lp + 1, rp - lp - 1));
+            size_t lb = rp + 1;
+            while (lb < src.size() && std::isspace(static_cast<unsigned char>(src[lb]))) ++lb;
+            if (!nqs.empty() && nqs[0].find("CompileClasspath") != std::string::npos &&
+                lb < src.size() && src[lb] == '{') {
+                size_t rb = find_matching_delim(src, lb, '{', '}');
+                if (rb != std::string::npos) {
+                    bool dummy_t = true;
+                    parse_dep_config_block(src.substr(lb + 1, rb - lb - 1), dummy_t, mod.global_excludes);
+                    cp = rb + 1;
+                    continue;
+                }
+            }
+            cp = rp + 1;
+        }
+    }
+    // 7. Copy/Sync tasks (e.g. prepareRelease) for dynamic `spinel package`
+    parse_copy_tasks(src, root_dir, mod.dir, path_vars, list_vars, mod);
     // 8. multiplatformResources { resourcesPackage = ...; resourcesClassName = ... }
     for (const auto& mblk : extract_blocks(src, "multiplatformResources")) {
         if (mod.moko_res_pkg.empty()) mod.moko_res_pkg = find_string_assign(mblk, "resourcesPackage");
         if (mod.moko_res_class.empty()) mod.moko_res_class = find_string_assign(mblk, "resourcesClassName");
+    }
+    // 9. Exported filtered Jar artifacts: `val apiJar by tasks.registering(Jar::class) { ... exclude(...) }`
+    //    paired with `artifacts { add("bridgeApiElements", apiJar) }`
+    {
+        std::map<std::string, ConfigArtifactSpec> jar_tasks;
+        size_t pos = 0;
+        while ((pos = src.find("tasks.registering(Jar::class)", pos)) != std::string::npos) {
+            size_t ls = src.rfind('\n', pos);
+            std::string line_prefix = pl_trim(src.substr(ls == std::string::npos ? 0 : ls + 1, pos - (ls == std::string::npos ? 0 : ls + 1)));
+            std::string tname;
+            if (line_prefix.rfind("val ", 0) == 0) {
+                size_t ns = 4;
+                while (ns < line_prefix.size() && std::isspace(static_cast<unsigned char>(line_prefix[ns]))) ++ns;
+                size_t ne = ns;
+                while (ne < line_prefix.size() && (std::isalnum(static_cast<unsigned char>(line_prefix[ne])) || line_prefix[ne] == '_')) ++ne;
+                tname = line_prefix.substr(ns, ne - ns);
+            }
+            size_t lb = src.find('{', pos + 29);
+            if (lb == std::string::npos) break;
+            size_t rb = find_matching_delim(src, lb, '{', '}');
+            if (rb == std::string::npos) break;
+            if (!tname.empty()) {
+                std::string body = src.substr(lb + 1, rb - lb - 1);
+                ConfigArtifactSpec spec;
+                for (const auto& inc : extract_call_args(body, "include")) {
+                    for (const auto& q : extract_quoted_strings(inc)) spec.includes.push_back(q);
+                }
+                for (const auto& exc : extract_call_args(body, "exclude")) {
+                    for (const auto& q : extract_quoted_strings(exc)) spec.excludes.push_back(q);
+                }
+                jar_tasks[tname] = std::move(spec);
+            }
+            pos = rb + 1;
+        }
+        for (const auto& ablk : extract_blocks(src, "artifacts")) {
+            for (const auto& aarg : extract_call_args(ablk, "add")) {
+                auto qs = extract_quoted_strings(aarg);
+                size_t comma = aarg.find(',');
+                if (!qs.empty() && comma != std::string::npos) {
+                    std::string tvar = pl_trim(aarg.substr(comma + 1));
+                    auto jit = jar_tasks.find(tvar);
+                    if (jit != jar_tasks.end()) {
+                        ConfigArtifactSpec s = jit->second;
+                        s.config_name = qs[0];
+                        mod.config_artifacts[qs[0]] = std::move(s);
+                    }
+                }
+            }
+        }
+    }
+    // 10. Detect Android SDK stub grafting tasks (`ResolveAndroidStubsTask` / `graftCompileApiJar`)
+    if (src.find("ResolveAndroidStubsTask") != std::string::npos || src.find("graftCompileApiJar") != std::string::npos) {
+        if (mod.stubs_output_jar.empty()) {
+            mod.stubs_output_jar = (mod.dir / "build" / "android-stubs" / "android-shims-resolved.jar").string();
+        }
+        for (const auto& [dp, cfg_name] : mod.project_dep_configs) {
+            if (std::find(mod.stubs_shim_modules.begin(), mod.stubs_shim_modules.end(), dp) == mod.stubs_shim_modules.end()) {
+                mod.stubs_shim_modules.push_back(dp);
+            }
+        }
     }
 }
 
@@ -1633,10 +1847,18 @@ inline LoadedProject load_gradle_project(
                            : (proj.root_dir / "settings.gradle");
     std::vector<std::string> mod_paths;
     std::map<std::string, fs::path> mod_dir_overrides;
+    std::vector<fs::path> included_builds;
     if (fs::is_regular_file(settings_path)) {
         proj.input_files.push_back(settings_path);
         std::string raw = pl_strip_comments(pl_read_file(settings_path));
         std::string eff = resolve_gradle_conditionals(raw, proj.root_dir, proj.properties);
+
+        for (const auto& ib_arg : extract_call_args(eff, "includeBuild")) {
+            for (const auto& ib : extract_quoted_strings(ib_arg)) {
+                fs::path ibp = proj.root_dir / ib;
+                if (fs::is_directory(ibp)) included_builds.push_back(ibp);
+            }
+        }
 
         proj.root_name = find_string_assign(eff, "rootProject.name");
 
@@ -1748,11 +1970,15 @@ inline LoadedProject load_gradle_project(
         if (!proj.kotlin_version.empty()) break;
     }
 
-    // 4. Load each buildSrc convention plugin (.gradle.kts) and helper functions (.kt) for inheritance
+    // 4. Load buildSrc & includeBuild convention plugins (.gradle.kts) and helper functions (.kt)
     std::map<std::string, std::string> convention_scripts;
     std::map<std::string, std::string> convention_helpers;
-    fs::path build_src_kt = proj.root_dir / "buildSrc" / "src" / "main" / "kotlin";
-    if (fs::is_directory(build_src_kt)) {
+    std::map<std::string, DepHelperSpec> dep_helpers;
+    std::vector<fs::path> build_logic_roots = { proj.root_dir / "buildSrc" };
+    for (const auto& ib : included_builds) build_logic_roots.push_back(ib);
+    for (const auto& bl_root : build_logic_roots) {
+        fs::path build_src_kt = bl_root / "src" / "main" / "kotlin";
+        if (!fs::is_directory(build_src_kt)) continue;
         for (const auto& e : fs::recursive_directory_iterator(build_src_kt)) {
             if (e.is_regular_file()) {
                 std::string fn = e.path().filename().string();
@@ -1764,6 +1990,7 @@ inline LoadedProject load_gradle_project(
                 } else if (fn.size() > 3 && fn.compare(fn.size() - 3, 3, ".kt") == 0) {
                     std::string src = pl_strip_comments(pl_read_file(e.path()));
                     proj.input_files.push_back(e.path());
+                    extract_dep_helpers_from_kotlin_src(src, dep_helpers);
                     // Extract `fun [Receiver.]name(...) { ... }` bodies
                     size_t fp = 0;
                     while ((fp = src.find("fun ", fp)) != std::string::npos) {
@@ -1813,16 +2040,16 @@ inline LoadedProject load_gradle_project(
                     : (mod.dir / "build.gradle");
         if (fs::is_regular_file(bf)) {
             proj.input_files.push_back(bf);
-            parse_build_script_into_module(pl_read_file(bf), proj.root_dir, proj.catalogs, mod);
+            parse_build_script_into_module(pl_read_file(bf), proj.root_dir, proj.catalogs, mod, dep_helpers);
             // Apply any referenced buildSrc convention plugins (so compileSdk/minSdk/jvmTarget/common deps/compiler args propagate)
             std::vector<std::string> applied_plugins = mod.plugins;
             for (const auto& pid : applied_plugins) {
                 auto cit = convention_scripts.find(pid);
                 if (cit != convention_scripts.end()) {
-                    parse_build_script_into_module(cit->second, proj.root_dir, proj.catalogs, mod);
+                    parse_build_script_into_module(cit->second, proj.root_dir, proj.catalogs, mod, dep_helpers);
                     for (const auto& [hname, hbody] : convention_helpers) {
                         if (cit->second.find(hname + "(") != std::string::npos) {
-                            parse_build_script_into_module(hbody, proj.root_dir, proj.catalogs, mod);
+                            parse_build_script_into_module(hbody, proj.root_dir, proj.catalogs, mod, dep_helpers);
                         }
                     }
                 }

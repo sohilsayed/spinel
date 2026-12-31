@@ -13,6 +13,7 @@ cp worker/AndroidStubResolver.java "$DEST/worker/AndroidStubResolver.java"
 cp worker/MavenResolver.java "$DEST/worker/MavenResolver.java"
 cp worker/CodegenRunner.java "$DEST/worker/CodegenRunner.java"
 cp worker/GradleTaskRunner.java "$DEST/worker/GradleTaskRunner.java"
+cp worker/AarUnpacker.java "$DEST/worker/AarUnpacker.java"
 cp worker/SpinelTestRunner.java "$DEST/worker/SpinelTestRunner.java"
 cp worker/*.class "$DEST/worker/" 2>/dev/null || true
 ln -sf "$DEST/spinel" "$BIN/spinel"

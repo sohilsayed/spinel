@@ -27,18 +27,27 @@ public final class MavenResolver {
         public final String version;
         public final boolean isPlatform;
         public final boolean fromKmpRedirect;
+        public final boolean transitive;
+        public final String ext;
         public final Set<String> exclusions;
 
         public Coord(String group, String artifact, String version, boolean isPlatform, Set<String> exclusions) {
-            this(group, artifact, version, isPlatform, false, exclusions);
+            this(group, artifact, version, isPlatform, false, true, "", exclusions);
         }
 
         public Coord(String group, String artifact, String version, boolean isPlatform, boolean fromKmpRedirect, Set<String> exclusions) {
+            this(group, artifact, version, isPlatform, fromKmpRedirect, true, "", exclusions);
+        }
+
+        public Coord(String group, String artifact, String version, boolean isPlatform, boolean fromKmpRedirect,
+                     boolean transitive, String ext, Set<String> exclusions) {
             this.group = group;
             this.artifact = artifact;
             this.version = version == null ? "" : version;
             this.isPlatform = isPlatform;
             this.fromKmpRedirect = fromKmpRedirect;
+            this.transitive = transitive;
+            this.ext = ext == null ? "" : ext;
             this.exclusions = exclusions == null ? Collections.emptySet() : exclusions;
         }
 
@@ -209,7 +218,9 @@ public final class MavenResolver {
         final Map<String, String> constraints = new HashMap<>();      // GMM dependencyConstraints (apply if selected)
         final Map<String, Boolean> resolvedModuleFlag = new HashMap<>();
         final Map<String, String> variantFileName = new HashMap<>();  // ga -> resolved .module file name
+        final Map<String, String> forcedExt = new HashMap<>();        // ga -> explicit @aar/@jar extension
         final Map<String, Set<String>> activeExclusions = new HashMap<>();
+        final Set<String> globalExclusions = new HashSet<>();
         final Set<String> visitedBoms = new HashSet<>();
         final Set<String> expanded = new HashSet<>();
         final ArrayDeque<Coord> queue = new ArrayDeque<>();
@@ -224,7 +235,7 @@ public final class MavenResolver {
             String v = st.constraints.getOrDefault(p.ga(), st.managedVer.getOrDefault(p.ga(), ""));
             if (!v.isEmpty()) {
                 it.remove();
-                enqueueNode(st, p.group, p.artifact, v, false, p.exclusions);
+                enqueueNode(st, p.group, p.artifact, v, false, p.transitive, p.ext, p.exclusions);
             }
         }
     }
@@ -269,13 +280,20 @@ public final class MavenResolver {
     }
 
     private void enqueueNode(GraphState st, String group, String artifact, String ver, boolean fromKmpRedirect, Set<String> exclusions) {
+        enqueueNode(st, group, artifact, ver, fromKmpRedirect, true, "", exclusions);
+    }
+
+    private void enqueueNode(GraphState st, String group, String artifact, String ver, boolean fromKmpRedirect,
+                             boolean transitive, String ext, Set<String> exclusions) {
+        if (isExcluded(st.globalExclusions, group, artifact)) return;
         String ga = group + ":" + artifact;
         String effVer = applyConstraint(st, ga, ver);
         if (effVer == null || effVer.isEmpty()) return;
+        if (ext != null && !ext.isEmpty()) st.forcedExt.put(ga, ext);
         if (shouldReplaceVersion(st.selectedVer.get(ga), effVer)) {
             st.selectedVer.put(ga, effVer);
             st.activeExclusions.put(ga, exclusions == null ? Collections.emptySet() : exclusions);
-            st.queue.add(new Coord(group, artifact, effVer, false, fromKmpRedirect, exclusions));
+            st.queue.add(new Coord(group, artifact, effVer, false, fromKmpRedirect, transitive, ext, exclusions));
         }
     }
 
@@ -284,8 +302,14 @@ public final class MavenResolver {
         while (!st.queue.isEmpty() && st.expanded.size() < safetyLimit) {
             Coord cur = st.queue.removeFirst();
             String activeVer = st.selectedVer.getOrDefault(cur.ga(), cur.version);
-            String expKey = cur.ga() + ":" + activeVer;
+            String expKey = cur.ga() + ":" + activeVer + (cur.transitive ? "" : ":notrans");
             if (!st.expanded.add(expKey)) continue;
+
+            if (!cur.transitive) {
+                st.resolvedModuleFlag.put(cur.ga(), true);
+                if (!cur.ext.isEmpty()) st.forcedExt.put(cur.ga(), cur.ext);
+                continue;
+            }
 
             // Try Gradle Module Metadata (.module) first via spec-compliant Attribute Matching
             ModuleVariant mv = tryParseModuleVariant(cur.group, cur.artifact, activeVer, isAndroid, isRuntime || isTest, stats);
@@ -362,8 +386,10 @@ public final class MavenResolver {
         }
     }
 
-    private GraphState seedGraph(List<Coord> roots, boolean isAndroid, boolean isRuntime, boolean isTest, ResolveResult res) {
+    private GraphState seedGraph(List<Coord> roots, boolean isAndroid, boolean isRuntime, boolean isTest,
+                                 Set<String> globalExclusions, ResolveResult res) {
         GraphState st = new GraphState();
+        if (globalExclusions != null) st.globalExclusions.addAll(globalExclusions);
         for (Coord r : roots) {
             if (r.isPlatform && !r.version.isEmpty()) {
                 collectBomManagedVersions(r.group, r.artifact, r.version, st, isAndroid, isRuntime || isTest);
@@ -371,23 +397,28 @@ public final class MavenResolver {
         }
         for (Coord r : roots) {
             if (r.isPlatform) continue;
+            if (isExcluded(st.globalExclusions, r.group, r.artifact)) continue;
             String v = r.version.isEmpty() ? st.managedVer.getOrDefault(r.ga(), "") : r.version;
             if (v.isEmpty()) {
                 st.pendingVersionless.add(r);
                 continue;
             }
-            enqueueNode(st, r.group, r.artifact, v, false, r.exclusions);
+            enqueueNode(st, r.group, r.artifact, v, false, r.transitive, r.ext, r.exclusions);
         }
         return st;
     }
 
     public ResolveResult resolve(List<Coord> roots, String targetPlatform, String scope) {
+        return resolve(roots, targetPlatform, scope, Collections.emptySet());
+    }
+
+    public ResolveResult resolve(List<Coord> roots, String targetPlatform, String scope, Set<String> globalExclusions) {
         ResolveResult res = new ResolveResult();
         boolean isRuntime = scope.equals("runtime");
         boolean isTest = scope.equals("test");
         boolean isAndroid = targetPlatform.equals("android");
 
-        GraphState st = seedGraph(roots, isAndroid, isRuntime, isTest, res);
+        GraphState st = seedGraph(roots, isAndroid, isRuntime, isTest, globalExclusions, res);
         runGraphBfs(st, isAndroid, isRuntime, isTest, res);
         drainPendingVersionless(st);
         runGraphBfs(st, isAndroid, isRuntime, isTest, res);
@@ -398,7 +429,7 @@ public final class MavenResolver {
         // introduced transitive dependencies of the upgraded version are also resolved.
         if (isAndroid && !isRuntime && !isTest) {
             ResolveResult dummy = new ResolveResult();
-            GraphState rtState = seedGraph(roots, true, true, false, null);
+            GraphState rtState = seedGraph(roots, true, true, false, globalExclusions, null);
             runGraphBfs(rtState, true, true, false, dummy);
 
             // Also propagate any runtime constraints/managed versions to still-pending versionless roots
@@ -444,12 +475,23 @@ public final class MavenResolver {
             final String ga = e.getKey();
             final String ver = e.getValue();
             final String cachedFile = st.variantFileName.get(ga);
+            final String fExt = st.forcedExt.get(ga);
             futures.add(dlPool.submit(() -> {
                 int col = ga.indexOf(':');
                 String g = ga.substring(0, col);
                 String a = ga.substring(col + 1);
                 Path art = null;
-                if (cachedFile != null && !cachedFile.isEmpty()) {
+                if (fExt != null && !fExt.isEmpty()) {
+                    art = locateFile(g, a, ver, a + "-" + ver + "." + fExt, res);
+                    if (art == null && fExt.equals("aar")) {
+                        // Some KMP Android variants publish `<artifact>-release.aar` or `<artifact>.aar`
+                        ModuleVariant mv = tryParseModuleVariant(g, a, ver, true, isRuntime || isTest, null);
+                        if (mv != null && !mv.fileName.isEmpty()) {
+                            art = locateFile(g, a, ver, mv.fileName, res);
+                        }
+                    }
+                }
+                if (art == null && cachedFile != null && !cachedFile.isEmpty()) {
                     art = locateFile(g, a, ver, cachedFile, res);
                 }
                 if (art == null) {
@@ -462,7 +504,7 @@ public final class MavenResolver {
                     PomModel pom = loadPom(g, a, ver);
                     String ext = (pom != null && pom.packaging.equals("aar")) ? "aar" : "jar";
                     art = locateFile(g, a, ver, a + "-" + ver + "." + ext, res);
-                    if (art == null && ext.equals("jar") && isAndroid) {
+                    if (art == null && ext.equals("jar") && (isAndroid || "aar".equals(fExt))) {
                         art = locateFile(g, a, ver, a + "-" + ver + ".aar", res);
                     }
                 }

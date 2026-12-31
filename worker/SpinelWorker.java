@@ -461,7 +461,7 @@ public class SpinelWorker {
                         out.println("DONE");
                     } else if (cmd.equals("BTA_COMPILE")) {
                         try {
-                            Path destDir = null, icDir = null;
+                            Path destDir = null, icDir = null, snapDir = null;
                             String mode = "CLEAN";
                             List<Path> sources = new ArrayList<>();
                             List<File> modified = new ArrayList<>();
@@ -470,6 +470,7 @@ public class SpinelWorker {
                             for (String l : lines) {
                                 if (l.startsWith("DEST=")) destDir = Paths.get(l.substring(5));
                                 else if (l.startsWith("IC_DIR=")) icDir = Paths.get(l.substring(7));
+                                else if (l.startsWith("SNAP_DIR=")) snapDir = Paths.get(l.substring(9));
                                 else if (l.startsWith("MODE=")) mode = l.substring(5);
                                 else if (l.startsWith("SRC=")) sources.add(Paths.get(l.substring(4)));
                                 else if (l.startsWith("MOD=")) modified.add(new File(l.substring(4)));
@@ -506,19 +507,37 @@ public class SpinelWorker {
                                 Files.createDirectories(destDir);
                                 Files.createDirectories(icDir);
 
+                                // Compute fast stat-only classpath signature so BTA can skip classpath diffing when unchanged
+                                List<Path> cpEntries = extractClasspathEntries(kargs);
+                                String cpSig = computeClasspathStatSig(cpEntries);
+                                Path cpSigFile = icDir.resolve(".cp-snap.sig");
+                                boolean cpUnchanged = false;
+                                if (mode.equals("INC") && Files.isRegularFile(cpSigFile)) {
+                                    try {
+                                        String prevSig = Files.readString(cpSigFile, StandardCharsets.UTF_8).trim();
+                                        cpUnchanged = cpSig.equals(prevSig);
+                                    } catch (IOException ignored) {}
+                                }
+
                                 JvmCompilationOperation.Builder b = jvmToolchain.jvmCompilationOperationBuilder(sources, destDir);
                                 b.getCompilerArguments().applyArgumentStrings(kargs);
                                 SourcesChanges changes = mode.equals("INC")
                                         ? new SourcesChanges.Known(modified, removed)
                                         : SourcesChanges.ToBeCalculated.INSTANCE;
-                                JvmSnapshotBasedIncrementalCompilationConfiguration ic =
-                                        b.snapshotBasedIcConfigurationBuilder(icDir, changes, Collections.emptyList()).build();
-                                b.set(JvmCompilationOperation.INCREMENTAL_COMPILATION, ic);
+                                JvmSnapshotBasedIncrementalCompilationConfiguration.Builder icBuilder =
+                                        b.snapshotBasedIcConfigurationBuilder(icDir, changes, Collections.emptyList());
+                                if (cpUnchanged) {
+                                    icBuilder.set(JvmSnapshotBasedIncrementalCompilationConfiguration.ASSURED_NO_CLASSPATH_SNAPSHOT_CHANGES, true);
+                                }
+                                b.set(JvmCompilationOperation.INCREMENTAL_COMPILATION, icBuilder.build());
 
                                 CapturingLogger logger = new CapturingLogger();
                                 CompilationResult res = session.executeOperation(b.build(), inProcess, logger);
                                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                                 int code = (res == CompilationResult.COMPILATION_SUCCESS) ? 0 : 1;
+                                if (code == 0) {
+                                    try { Files.writeString(cpSigFile, cpSig, StandardCharsets.UTF_8); } catch (IOException ignored) {}
+                                }
                                 out.println("CODE=" + code + " MS=" + ms + " RESULT=" + res);
                                 if (code != 0) {
                                     List<String> allLines = new ArrayList<>();
@@ -801,25 +820,17 @@ public class SpinelWorker {
                     } else if (cmd.equals("UNPACK_AAR")) {
                         try {
                             Path aar = null, outJar = null;
+                            boolean synthR = false;
                             for (String l : lines) {
                                 if (l.startsWith("AAR=")) aar = Paths.get(l.substring(4));
                                 else if (l.startsWith("OUT=")) outJar = Paths.get(l.substring(4));
+                                else if (l.equals("SYNTH_R=1")) synthR = true;
                             }
                             if (aar == null || outJar == null || !Files.isRegularFile(aar)) {
                                 out.println("CODE=1 MS=0");
                                 out.println("LOG:UNPACK_AAR requires valid AAR= and OUT=");
                             } else {
-                                if (outJar.getParent() != null) Files.createDirectories(outJar.getParent());
-                                boolean found = false;
-                                try (ZipFile zf = new ZipFile(aar.toFile())) {
-                                    ZipEntry ce = zf.getEntry("classes.jar");
-                                    if (ce != null) {
-                                        try (InputStream is = zf.getInputStream(ce)) {
-                                            Files.copy(is, outJar, StandardCopyOption.REPLACE_EXISTING);
-                                        }
-                                        found = true;
-                                    }
-                                }
+                                boolean found = AarUnpacker.unpack(aar, outJar, synthR);
                                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                                 out.println("CODE=" + (found ? 0 : 1) + " MS=" + ms);
                             }
@@ -1239,20 +1250,37 @@ public class SpinelWorker {
                             boolean offline = false;
                             List<String> repos = new ArrayList<>();
                             List<MavenResolver.Coord> roots = new ArrayList<>();
+                            Set<String> globalExclusions = new HashSet<>();
                             for (String l : lines) {
                                 if (l.startsWith("SPINEL_HOME=")) spinelHome = Paths.get(l.substring(12));
                                 else if (l.startsWith("PLATFORM=")) platform = l.substring(9).trim();
                                 else if (l.startsWith("SCOPE=")) scope = l.substring(6).trim();
                                 else if (l.equals("OFFLINE=1")) offline = true;
                                 else if (l.startsWith("REPO=")) repos.add(l.substring(5).trim());
+                                else if (l.startsWith("EXCL=")) globalExclusions.add(l.substring(5).trim());
                                 else if (l.startsWith("DEP=") || l.startsWith("BOM=")) {
                                     boolean isPlat = l.startsWith("BOM=");
                                     String raw = l.substring(4).trim();
-                                    String[] parts = raw.split(":");
+                                    String[] segs = raw.split(";");
+                                    String coordPart = segs[0].trim();
+                                    boolean transitive = true;
+                                    Set<String> excls = new HashSet<>();
+                                    for (int si = 1; si < segs.length; si++) {
+                                        String seg = segs[si].trim();
+                                        if (seg.equals("notrans")) transitive = false;
+                                        else if (seg.startsWith("excl=")) excls.add(seg.substring(5).trim());
+                                    }
+                                    String ext = "";
+                                    int at = coordPart.lastIndexOf('@');
+                                    if (at > 0 && coordPart.indexOf(':', at) < 0) {
+                                        ext = coordPart.substring(at + 1).trim();
+                                        coordPart = coordPart.substring(0, at);
+                                    }
+                                    String[] parts = coordPart.split(":");
                                     if (parts.length >= 2) {
                                         String g = parts[0], a = parts[1];
                                         String v = parts.length >= 3 ? parts[2] : "";
-                                        roots.add(new MavenResolver.Coord(g, a, v, isPlat, Collections.emptySet()));
+                                        roots.add(new MavenResolver.Coord(g, a, v, isPlat, false, transitive, ext, excls));
                                     }
                                 }
                             }
@@ -1272,7 +1300,7 @@ public class SpinelWorker {
                             final boolean fOffline = offline;
                             final List<String> fRepos = new ArrayList<>(repos);
                             MavenResolver resolver = resolverCache.computeIfAbsent(cacheKey, k -> new MavenResolver(fHome, fRepos, fOffline));
-                            MavenResolver.ResolveResult r = resolver.resolve(roots, platform, scope);
+                            MavenResolver.ResolveResult r = resolver.resolve(roots, platform, scope, globalExclusions);
                             long ms = (System.nanoTime() - t0) / 1_000_000L;
                             out.println("CODE=0 MS=" + ms
                                 + " FILES=" + r.compileFiles.size()
@@ -1374,5 +1402,65 @@ public class SpinelWorker {
             try { pool.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
         }
         if (!server.isClosed()) server.close();
+    }
+
+    private static List<Path> extractClasspathEntries(List<String> kargs) {
+        List<Path> out = new ArrayList<>();
+        for (int i = 0; i + 1 < kargs.size(); i++) {
+            if (kargs.get(i).equals("-classpath") || kargs.get(i).equals("-cp")) {
+                String cp = kargs.get(i + 1);
+                for (String part : cp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                    String t = part.trim();
+                    if (t.isEmpty()) continue;
+                    Path p = Paths.get(t);
+                    if (Files.exists(p)) out.add(p);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static String entryStatToken(Path p) {
+        try {
+            if (Files.isRegularFile(p)) {
+                return p.toAbsolutePath().normalize() + "|" + Files.size(p) + "|" + Files.getLastModifiedTime(p).toMillis();
+            } else if (Files.isDirectory(p)) {
+                // Fast directory token: count + max mtime of .class files
+                long[] stats = {0L, 0L};
+                try (var s = Files.walk(p)) {
+                    s.filter(Files::isRegularFile).forEach(f -> {
+                        stats[0]++;
+                        try {
+                            long mt = Files.getLastModifiedTime(f).toMillis();
+                            if (mt > stats[1]) stats[1] = mt;
+                        } catch (IOException ignored) {}
+                    });
+                }
+                return p.toAbsolutePath().normalize() + "|D|" + stats[0] + "|" + stats[1];
+            }
+        } catch (IOException ignored) {}
+        return p.toAbsolutePath().normalize() + "|M";
+    }
+
+    private static String sha256Hex16(String input) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] dig = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < 16 && i < dig.length; i++) {
+                sb.append(String.format("%02x", dig[i] & 0xff));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(input.hashCode());
+        }
+    }
+
+    private static String computeClasspathStatSig(List<Path> cpEntries) {
+        StringBuilder sb = new StringBuilder(cpEntries.size() * 64);
+        for (Path p : cpEntries) {
+            sb.append(entryStatToken(p)).append('\n');
+        }
+        return sha256Hex16(sb.toString());
     }
 }

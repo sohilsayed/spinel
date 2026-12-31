@@ -503,6 +503,87 @@ kotlin {
     CHECK(std::find(fm.free_compiler_args.begin(), fm.free_compiler_args.end(), "-opt-in=kotlin.RequiresOptIn") != fm.free_compiler_args.end(), "optIn.add mapped to -opt-in");
     CHECK(!fm.source_dirs.empty(), "flavor sourceSet kotlin.directories.add merged");
 
+    // 5. Exported filtered Jar configuration (`artifacts { add("bridgeApiElements", apiJar) }`) + consumer binding
+    spinel::LoadedModule shim_m;
+    shim_m.path = ":desktop:android-shims";
+    shim_m.dir = tmp;
+    spinel::parse_build_script_into_module(R"(
+val apiJar by tasks.registering(Jar::class) {
+    from(sourceSets.main.get().output) {
+        exclude("androidx/**", "tachiyomi/**")
+    }
+}
+artifacts {
+    add("bridgeApiElements", apiJar)
+}
+)", tmp, cats, shim_m);
+    CHECK(shim_m.config_artifacts.count("bridgeApiElements") == 1 &&
+          shim_m.config_artifacts["bridgeApiElements"].excludes.size() == 2,
+          "exported Jar configuration artifact excludes parsed");
+
+    spinel::LoadedModule bridge_m;
+    bridge_m.path = ":desktop:bridges:core";
+    bridge_m.dir = tmp;
+    spinel::parse_build_script_into_module(R"(
+dependencies {
+    compileOnly(project(":desktop:android-shims", configuration = "bridgeApiElements"))
+}
+)", tmp, cats, bridge_m);
+    CHECK(bridge_m.project_dep_configs[":desktop:android-shims"] == "bridgeApiElements",
+          "project(..., configuration = ...) recorded on consumer");
+
+    // 6. Dynamic build-logic dep helper learning, catalog val interpolation, non-transitive edges, Sync copy rules
+    std::map<std::string, spinel::DepHelperSpec> helpers;
+    spinel::extract_dep_helpers_from_kotlin_src(R"(
+fun KotlinDependencyHandler.desktopJarImpl(dep: Provider<MinimalExternalModuleDependency>, ext: String = "jar") {
+    val d = dep.get()
+    implementation("${d.group}:${d.name}:${d.version}@$ext") { isTransitive = false }
+}
+)", helpers);
+    CHECK(helpers.count("desktopJarImpl") == 1 && !helpers["desktopJarImpl"].transitive && helpers["desktopJarImpl"].default_ext == "jar",
+          "build-logic dep helper transitivity and default ext learned dynamically");
+
+    std::string toml2 = R"(
+[libraries]
+markdown-coil = { module = "com.mikepenz:multiplatform-markdown-renderer-coil3", version = "0.39.2" }
+ui-aar = { module = "androidx.core:core", version = "1.18.0" }
+)";
+    std::map<std::string, spinel::VersionCatalog> cats2;
+    cats2["libs"] = spinel::parse_version_catalog_str("libs", toml2);
+    spinel::LoadedModule dm;
+    dm.path = ":desktop:app";
+    dm.dir = tmp;
+    spinel::parse_build_script_into_module(R"(
+val nativeOut = layout.buildDirectory.dir("native-libs")
+val resDirs = listOf("app/src/main/res")
+dependencies {
+    val mc = libs.markdown.coil.get()
+    implementation("${mc.group}:${mc.name}:${mc.version}") {
+        exclude(group = "io.coil-kt.coil3")
+    }
+    desktopJarImpl(libs.ui.aar, "aar")
+}
+configurations.named("jvmCompileClasspath") {
+    exclude(group = "dev.icerock.moko", module = "resources-jvm")
+}
+tasks.register<Sync>("prepareRelease") {
+    from(nativeOut) { include("Chimahon.exe") }
+    for (dir in resDirs) {
+        from(dir) { into("res"); include("drawable*/**") }
+    }
+}
+)", tmp, cats2, dm, helpers);
+    CHECK(dm.maven_deps.size() == 2, "both interpolated val dep and helper dep parsed");
+    CHECK(dm.maven_deps[0].artifact == "multiplatform-markdown-renderer-coil3" &&
+          dm.maven_deps[0].excludes.size() == 1 && dm.maven_deps[0].excludes[0] == "io.coil-kt.coil3:*",
+          "val catalog interpolation + exclude block parsed");
+    CHECK(!dm.maven_deps[1].transitive && dm.maven_deps[1].ext == "aar",
+          "learned helper marks dep non-transitive with @aar ext");
+    CHECK(dm.global_excludes.size() == 1 && dm.global_excludes[0] == "dev.icerock.moko:resources-jvm",
+          "CompileClasspath global exclude parsed");
+    CHECK(dm.copy_rules.size() == 2 && dm.copy_rules[1].into_rel == "res",
+          "register<Sync> and for-loop resDirs copy rules parsed");
+
     fs::remove_all(tmp, ec);
 }
 
