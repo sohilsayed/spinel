@@ -26,6 +26,9 @@ copy /Y worker\MavenResolver.java "%DEST%\worker\MavenResolver.java" >nul
 copy /Y worker\CodegenRunner.java "%DEST%\worker\CodegenRunner.java" >nul
 copy /Y worker\GradleTaskRunner.java "%DEST%\worker\GradleTaskRunner.java" >nul
 copy /Y worker\AarUnpacker.java "%DEST%\worker\AarUnpacker.java" >nul
+copy /Y worker\SqlDelightRunner.java "%DEST%\worker\SqlDelightRunner.java" >nul
+copy /Y worker\ManagedTaskRunner.java "%DEST%\worker\ManagedTaskRunner.java" >nul
+copy /Y worker\ArchiveOps.java "%DEST%\worker\ArchiveOps.java" >nul
 copy /Y worker\SpinelTestRunner.java "%DEST%\worker\SpinelTestRunner.java" >nul
 if exist worker\*.class copy /Y worker\*.class "%DEST%\worker\" >nul
 popd

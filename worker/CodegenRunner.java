@@ -77,38 +77,58 @@ public final class CodegenRunner {
             common.append("package ").append(pkg).append("\n\n")
                   .append("import dev.icerock.moko.resources.PluralsResource\n")
                   .append("import dev.icerock.moko.resources.ResourceContainer\n")
-                  .append("import dev.icerock.moko.resources.StringResource\n\n")
+                  .append("import dev.icerock.moko.resources.ResourcePlatformDetails\n")
+                  .append("import dev.icerock.moko.resources.StringResource\n")
+                  .append("import kotlin.collections.List\n\n")
                   .append("public expect object ").append(className).append(" {\n");
             if (!baseStrings.isEmpty()) {
-                common.append("  public object strings : ResourceContainer<StringResource> {\n");
+                common.append("  public object strings : ResourceContainer<StringResource> {\n")
+                      .append("    override val __platformDetails: ResourcePlatformDetails\n");
                 for (String key : baseStrings.keySet()) {
                     common.append("    public val ").append(sanitizeKotlinId(key)).append(": StringResource\n");
                 }
-                common.append("  }\n");
+                common.append("    override fun values(): List<StringResource>\n")
+                      .append("  }\n");
             }
             if (!basePlurals.isEmpty()) {
-                common.append("  public object plurals : ResourceContainer<PluralsResource> {\n");
+                common.append("  public object plurals : ResourceContainer<PluralsResource> {\n")
+                      .append("    override val __platformDetails: ResourcePlatformDetails\n");
                 for (String key : basePlurals.keySet()) {
                     common.append("    public val ").append(sanitizeKotlinId(key)).append(": PluralsResource\n");
                 }
-                common.append("  }\n");
+                common.append("    override fun values(): List<PluralsResource>\n")
+                      .append("  }\n");
             }
             common.append("}\n");
             writeIfChanged(commonFile, common.toString());
 
             // 2. Generate target actual MR.kt (androidMain or jvmMain)
+            boolean isAndroid = target.equalsIgnoreCase("android");
+            String pkgFlat = pkg.replace(".", "");
+            String stringsBundleName = "localization/" + pkgFlat + "_mokoBundle";
+            String pluralsBundleName = "localization/" + pkgFlat + "_mokoPluralsBundle";
+
             StringBuilder actual = new StringBuilder(65536);
             actual.append("package ").append(pkg).append("\n\n")
                   .append("import dev.icerock.moko.resources.PluralsResource\n")
                   .append("import dev.icerock.moko.resources.ResourceContainer\n")
                   .append("import dev.icerock.moko.resources.ResourcePlatformDetails\n")
-                  .append("import dev.icerock.moko.resources.StringResource\n")
-                  .append("import kotlin.collections.List\n\n")
+                  .append("import dev.icerock.moko.resources.StringResource\n");
+            if (!isAndroid) actual.append("import java.lang.ClassLoader\n");
+            actual.append("import kotlin.collections.List\n\n")
                   .append("public actual object ").append(className).append(" {\n");
-            boolean isAndroid = target.equalsIgnoreCase("android");
+            if (!isAndroid) {
+                actual.append("  private val resourcesClassLoader: ClassLoader = ")
+                      .append(className).append("::class.java.classLoader\n");
+            }
             if (!baseStrings.isEmpty()) {
                 actual.append("  public actual object strings : ResourceContainer<StringResource> {\n");
-                actual.append("    public actual override val __platformDetails: ResourcePlatformDetails = ResourcePlatformDetails()\n");
+                if (isAndroid) {
+                    actual.append("    public actual override val __platformDetails: ResourcePlatformDetails = ResourcePlatformDetails()\n");
+                } else {
+                    actual.append("    public actual override val __platformDetails: ResourcePlatformDetails = ResourcePlatformDetails(resourcesClassLoader)\n")
+                          .append("    private val stringsBundle: String = \"").append(stringsBundleName).append("\"\n");
+                }
                 for (String key : baseStrings.keySet()) {
                     String id = sanitizeKotlinId(key);
                     if (isAndroid) {
@@ -116,11 +136,11 @@ public final class CodegenRunner {
                               .append(": StringResource = StringResource(R.string.").append(key).append(")\n");
                     } else {
                         actual.append("    public actual val ").append(id)
-                              .append(": StringResource = StringResource(\"").append(key)
-                              .append("\", \"").append(className).append("_strings\", this::class.java.classLoader)\n");
+                              .append(": StringResource = StringResource(resourcesClassLoader = __platformDetails.resourcesClassLoader, bundleName = stringsBundle, key = \"")
+                              .append(key).append("\")\n");
                     }
                 }
-                actual.append("    public override fun values(): List<StringResource> = listOf(");
+                actual.append("    public actual override fun values(): List<StringResource> = listOf(");
                 int idx = 0;
                 for (String key : baseStrings.keySet()) {
                     if (idx++ > 0) actual.append(", ");
@@ -130,7 +150,12 @@ public final class CodegenRunner {
             }
             if (!basePlurals.isEmpty()) {
                 actual.append("  public actual object plurals : ResourceContainer<PluralsResource> {\n");
-                actual.append("    public actual override val __platformDetails: ResourcePlatformDetails = ResourcePlatformDetails()\n");
+                if (isAndroid) {
+                    actual.append("    public actual override val __platformDetails: ResourcePlatformDetails = ResourcePlatformDetails()\n");
+                } else {
+                    actual.append("    public actual override val __platformDetails: ResourcePlatformDetails = ResourcePlatformDetails(resourcesClassLoader)\n")
+                          .append("    private val pluralsBundle: String = \"").append(pluralsBundleName).append("\"\n");
+                }
                 for (String key : basePlurals.keySet()) {
                     String id = sanitizeKotlinId(key);
                     if (isAndroid) {
@@ -138,11 +163,11 @@ public final class CodegenRunner {
                               .append(": PluralsResource = PluralsResource(R.plurals.").append(key).append(")\n");
                     } else {
                         actual.append("    public actual val ").append(id)
-                              .append(": PluralsResource = PluralsResource(\"").append(key)
-                              .append("\", \"").append(className).append("_plurals\", this::class.java.classLoader)\n");
+                              .append(": PluralsResource = PluralsResource(resourcesClassLoader = __platformDetails.resourcesClassLoader, bundleName = pluralsBundle, key = \"")
+                              .append(key).append("\")\n");
                     }
                 }
-                actual.append("    public override fun values(): List<PluralsResource> = listOf(");
+                actual.append("    public actual override fun values(): List<PluralsResource> = listOf(");
                 int idx = 0;
                 for (String key : basePlurals.keySet()) {
                     if (idx++ > 0) actual.append(", ");
@@ -153,25 +178,62 @@ public final class CodegenRunner {
             actual.append("}\n");
             writeIfChanged(targetFile, actual.toString());
 
-            // 3. Copy XML resources to Android res/values* if requested
-            int copiedXml = 0;
+            // 3. Emit Android res/values* XMLs OR JVM localization/*.properties bundles
+            int emittedRes = 0;
             if (outAndroidResDir != null) {
-                try (Stream<Path> dirs = Files.list(mokoResDir)) {
-                    for (Path d : dirs.filter(Files::isDirectory).toList()) {
-                        String dn = d.getFileName().toString();
-                        String outSub = dn.equals("base") ? "values" : ("values-" + dn);
-                        Path dstDir = outAndroidResDir.resolve(outSub);
-                        try (Stream<Path> xmls = Files.list(d)) {
-                            for (Path xf : xmls.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".xml")).toList()) {
-                                Files.createDirectories(dstDir);
-                                Files.copy(xf, dstDir.resolve(xf.getFileName()), StandardCopyOption.REPLACE_EXISTING);
-                                copiedXml++;
+                if (isAndroid) {
+                    try (Stream<Path> dirs = Files.list(mokoResDir)) {
+                        for (Path d : dirs.filter(Files::isDirectory).toList()) {
+                            String dn = d.getFileName().toString();
+                            String outSub = dn.equals("base") ? "values" : ("values-" + dn);
+                            Path dstDir = outAndroidResDir.resolve(outSub);
+                            try (Stream<Path> xmls = Files.list(d)) {
+                                for (Path xf : xmls.filter(p -> Files.isRegularFile(p) && p.toString().endsWith(".xml")).toList()) {
+                                    Files.createDirectories(dstDir);
+                                    Files.copy(xf, dstDir.resolve(xf.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+                                    emittedRes++;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Path locDir = outAndroidResDir.resolve("localization");
+                    Files.createDirectories(locDir);
+                    try (Stream<Path> dirs = Files.list(mokoResDir)) {
+                        for (Path d : dirs.filter(Files::isDirectory).sorted().toList()) {
+                            String dn = d.getFileName().toString();
+                            String locSuffix = mokoLocaleSuffix(dn);
+                            LinkedHashMap<String, String> locStrings = new LinkedHashMap<>();
+                            LinkedHashMap<String, LinkedHashMap<String, String>> locPlurals = new LinkedHashMap<>();
+                            try (Stream<Path> xmls = Files.list(d)) {
+                                for (Path xf : xmls.filter(p -> Files.isRegularFile(p) && p.toString().toLowerCase().endsWith(".xml")).sorted().toList()) {
+                                    parseAndroidValuesXml(xf, locStrings, locPlurals);
+                                }
+                            }
+                            if (!locStrings.isEmpty()) {
+                                StringBuilder pb = new StringBuilder(locStrings.size() * 48);
+                                for (var e : locStrings.entrySet()) {
+                                    pb.append(e.getKey()).append(" = ").append(escapePropertiesVal(e.getValue())).append('\n');
+                                }
+                                writeIfChanged(locDir.resolve(pkgFlat + "_mokoBundle" + locSuffix + ".properties"), pb.toString());
+                                emittedRes++;
+                            }
+                            if (!locPlurals.isEmpty()) {
+                                StringBuilder pb = new StringBuilder(locPlurals.size() * 96);
+                                for (var e : locPlurals.entrySet()) {
+                                    for (var qe : e.getValue().entrySet()) {
+                                        pb.append(e.getKey()).append('.').append(qe.getKey())
+                                          .append(" = ").append(escapePropertiesVal(qe.getValue())).append('\n');
+                                    }
+                                }
+                                writeIfChanged(locDir.resolve(pkgFlat + "_mokoPluralsBundle" + locSuffix + ".properties"), pb.toString());
+                                emittedRes++;
                             }
                         }
                     }
                 }
             }
-            return new Result(0, "strings=" + baseStrings.size() + " plurals=" + basePlurals.size() + " xml=" + copiedXml);
+            return new Result(0, "strings=" + baseStrings.size() + " plurals=" + basePlurals.size() + " res=" + emittedRes);
         } catch (Throwable t) {
             Result r = new Result(1, "MOKO_RES failed");
             r.logs.add(t.toString());
@@ -356,6 +418,38 @@ public final class CodegenRunner {
                 }
             }
         }
+    }
+
+    private static String mokoLocaleSuffix(String dirName) {
+        if (dirName == null || dirName.isEmpty() || dirName.equals("base")) return "";
+        String norm = dirName;
+        if (norm.startsWith("b+")) norm = norm.substring(2).replace('+', '_');
+        norm = norm.replace("-r", "_").replace('-', '_');
+        return "_" + norm;
+    }
+
+    private static String escapePropertiesVal(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) s = s.substring(1, s.length() - 1);
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < s.length()) {
+                char n = s.charAt(i + 1);
+                if (n == '\'' || n == '"') { sb.append(n); i++; continue; }
+                if (n == 'n') { sb.append("\\n"); i++; continue; }
+                if (n == 't') { sb.append("\\t"); i++; continue; }
+                sb.append("\\\\");
+                continue;
+            }
+            if (c == '\\') sb.append("\\\\");
+            else if (c == '\n') sb.append("\\n");
+            else if (c == '\r') continue;
+            else if (c == '\t') sb.append("\\t");
+            else sb.append(c);
+        }
+        return sb.toString();
     }
 
     private static String sanitizeKotlinId(String raw) {

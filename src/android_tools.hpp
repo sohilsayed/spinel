@@ -94,6 +94,9 @@ inline fs::path ensure_worker_compiled(
     fs::path codegen_src = find_bundled_file(exe_dir, "worker/CodegenRunner.java");
     fs::path taskrunner_src = find_bundled_file(exe_dir, "worker/GradleTaskRunner.java");
     fs::path aarunpack_src = find_bundled_file(exe_dir, "worker/AarUnpacker.java");
+    fs::path sqldelight_src = find_bundled_file(exe_dir, "worker/SqlDelightRunner.java");
+    fs::path managed_src = find_bundled_file(exe_dir, "worker/ManagedTaskRunner.java");
+    fs::path archive_src = find_bundled_file(exe_dir, "worker/ArchiveOps.java");
     auto worker_uptodate = [&](const fs::path& dir) -> bool {
         fs::path cls = dir / "SpinelWorker.class";
         if (!fs::is_regular_file(cls)) return false;
@@ -102,6 +105,9 @@ inline fs::path ensure_worker_compiled(
         if (!codegen_src.empty() && !fs::is_regular_file(dir / "CodegenRunner.class")) return false;
         if (!taskrunner_src.empty() && !fs::is_regular_file(dir / "GradleTaskRunner.class")) return false;
         if (!aarunpack_src.empty() && !fs::is_regular_file(dir / "AarUnpacker.class")) return false;
+        if (!sqldelight_src.empty() && !fs::is_regular_file(dir / "SqlDelightRunner.class")) return false;
+        if (!managed_src.empty() && !fs::is_regular_file(dir / "ManagedTaskRunner.class")) return false;
+        if (!archive_src.empty() && !fs::is_regular_file(dir / "ArchiveOps.class")) return false;
         std::error_code ec;
         auto cls_mt = fs::last_write_time(cls, ec);
         if (ec) return false;
@@ -125,6 +131,18 @@ inline fs::path ensure_worker_compiled(
         if (!aarunpack_src.empty()) {
             auto acls_mt = fs::last_write_time(dir / "AarUnpacker.class", ec);
             if (ec || acls_mt < fs::last_write_time(aarunpack_src, ec)) return false;
+        }
+        if (!sqldelight_src.empty()) {
+            auto scls_mt = fs::last_write_time(dir / "SqlDelightRunner.class", ec);
+            if (ec || scls_mt < fs::last_write_time(sqldelight_src, ec)) return false;
+        }
+        if (!managed_src.empty()) {
+            auto mtcls_mt = fs::last_write_time(dir / "ManagedTaskRunner.class", ec);
+            if (ec || mtcls_mt < fs::last_write_time(managed_src, ec)) return false;
+        }
+        if (!archive_src.empty()) {
+            auto arcls_mt = fs::last_write_time(dir / "ArchiveOps.class", ec);
+            if (ec || arcls_mt < fs::last_write_time(archive_src, ec)) return false;
         }
         return true;
     };
@@ -159,6 +177,9 @@ inline fs::path ensure_worker_compiled(
     if (!codegen_src.empty()) jc_args.push_back(codegen_src.string());
     if (!taskrunner_src.empty()) jc_args.push_back(taskrunner_src.string());
     if (!aarunpack_src.empty()) jc_args.push_back(aarunpack_src.string());
+    if (!sqldelight_src.empty()) jc_args.push_back(sqldelight_src.string());
+    if (!managed_src.empty()) jc_args.push_back(managed_src.string());
+    if (!archive_src.empty()) jc_args.push_back(archive_src.string());
     int rc = run_process("javac", jc_args, false);
     if (rc != 0 || !fs::is_regular_file(cached_cls)) {
         std::cerr << "[spinel] ERROR: failed to auto-compile SpinelWorker.java (exit=" << rc << ")\n";
@@ -646,6 +667,124 @@ inline std::vector<std::string> run_incremental_aidl(
     }
     std::sort(gen_files.begin(), gen_files.end());
     return gen_files;
+}
+
+// First-time host CMake configure + build + stage built .dll/.so/.dylib/.exe into build/native-libs.
+inline bool ensure_host_cmake_built(
+    const fs::path& mod_dir,
+    const std::string& sdk_dir,
+    const fs::path& spinel_cache_root,
+    bool verbose
+) {
+    std::error_code ec;
+    fs::path cm_src_dir;
+    for (const auto& cand : {mod_dir / "native-build", mod_dir.parent_path() / "native-build"}) {
+        if (fs::is_regular_file(cand / "CMakeLists.txt", ec)) {
+            cm_src_dir = cand;
+            break;
+        }
+    }
+    if (cm_src_dir.empty()) return false;
+
+    fs::path cm_build = mod_dir / "build" / "native-cmake";
+    fs::path out_libs = mod_dir / "build" / "native-libs";
+    bool has_ninja_cfg = fs::is_regular_file(cm_build / "build.ninja", ec);
+    bool has_staged = fs::is_directory(out_libs, ec) && !fs::is_empty(out_libs, ec);
+    if (has_ninja_cfg && has_staged) return true;
+
+    std::string cmake_exe = "cmake";
+    std::string ninja_exe;
+    if (!sdk_dir.empty()) {
+        std::string sdk_cm = detect_latest_subdir(fs::path(sdk_dir) / "cmake", "bin");
+        if (!sdk_cm.empty()) {
+#ifdef _WIN32
+            fs::path c = fs::path(sdk_cm) / "bin" / "cmake.exe";
+            fs::path n = fs::path(sdk_cm) / "bin" / "ninja.exe";
+#else
+            fs::path c = fs::path(sdk_cm) / "bin" / "cmake";
+            fs::path n = fs::path(sdk_cm) / "bin" / "ninja";
+#endif
+            if (fs::is_regular_file(c, ec)) cmake_exe = c.string();
+            if (fs::is_regular_file(n, ec)) ninja_exe = n.string();
+        }
+    }
+
+    fs::create_directories(cm_build, ec);
+    // Reuse any cached CMake fetched SDK subdirs (e.g. webview2-sdk) to avoid redownloading on clean clones
+    fs::path cmake_dep_cache = spinel_cache_root / "caches" / "cmake-deps";
+    if (fs::is_directory(cmake_dep_cache, ec)) {
+        for (const auto& ce : fs::directory_iterator(cmake_dep_cache, ec)) {
+            if (!ec && ce.is_directory(ec)) {
+                fs::path dst = cm_build / ce.path().filename();
+                if (!fs::exists(dst, ec)) {
+                    fs::copy(ce.path(), dst, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+                }
+            }
+        }
+    }
+
+    if (!has_ninja_cfg) {
+        std::vector<std::string> cfg_args = {
+            "-S", cm_src_dir.string(),
+            "-B", cm_build.string(),
+            "-DCMAKE_BUILD_TYPE=Release"
+        };
+        if (!ninja_exe.empty()) {
+            cfg_args.push_back("-G");
+            cfg_args.push_back("Ninja");
+            cfg_args.push_back("-DCMAKE_MAKE_PROGRAM=" + fs::path(ninja_exe).generic_string());
+        }
+#ifdef _WIN32
+        // Prefer MinGW g++/gcc on PATH when using Ninja on Windows (matches standard cross-platform toolchains)
+        std::string gpp_path, gcc_path;
+        const char* path_env = std::getenv("PATH");
+        if (path_env) {
+            std::stringstream pss(path_env);
+            std::string seg;
+            while (std::getline(pss, seg, ';')) {
+                if (seg.empty()) continue;
+                fs::path cand = fs::path(seg) / "g++.exe";
+                if (fs::is_regular_file(cand, ec)) {
+                    gpp_path = cand.generic_string();
+                    fs::path cc = fs::path(seg) / "gcc.exe";
+                    if (fs::is_regular_file(cc, ec)) gcc_path = cc.generic_string();
+                    break;
+                }
+            }
+        }
+        if (!gpp_path.empty()) cfg_args.push_back("-DCMAKE_CXX_COMPILER=" + gpp_path);
+        if (!gcc_path.empty()) cfg_args.push_back("-DCMAKE_C_COMPILER=" + gcc_path);
+#endif
+        const char* jh = std::getenv("JAVA_HOME");
+        if (jh && jh[0]) cfg_args.push_back(std::string("-DJAVA_HOME=") + fs::path(jh).generic_string());
+        std::cout << "[spinel] Configuring host CMake -> " << cm_build.string() << "\n";
+        int rc = run_process(cmake_exe, cfg_args, !verbose);
+        if (rc != 0) {
+            std::cerr << "[spinel] WARNING: host CMake configure failed (exit=" << rc << ")\n";
+            return false;
+        }
+    }
+    std::cout << "[spinel] Building host CMake -> " << cm_build.string() << "\n";
+    int brc = run_process(cmake_exe, {"--build", cm_build.string(), "--parallel"}, !verbose);
+    if (brc != 0) {
+        std::cerr << "[spinel] WARNING: host CMake build failed (exit=" << brc << ")\n";
+        return false;
+    }
+    fs::create_directories(out_libs, ec);
+    for (auto it = fs::recursive_directory_iterator(cm_build, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            std::string dn = it->path().filename().string();
+            if (dn == "CMakeFiles" || dn.find("-sdk") != std::string::npos) it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        std::string ext = it->path().extension().string();
+        if (ext == ".dll" || ext == ".so" || ext == ".dylib" || ext == ".exe") {
+            fs::copy_file(it->path(), out_libs / it->path().filename(), fs::copy_options::overwrite_existing, ec);
+        }
+    }
+    return true;
 }
 
 } // namespace spinel

@@ -1,7 +1,9 @@
 #pragma once
 
+#include "desktop_dsl.hpp"
 #include "dsl_helpers.hpp"
 #include "hash.hpp"
+#include "managed_task_dsl.hpp"
 #include "toml_parser.hpp"
 
 #include <algorithm>
@@ -107,6 +109,15 @@ struct LoadedModule {
     std::string kmp_jvm_target_name;              // e.g. "desktop" for jvm("desktop"), else "jvm"
     std::string moko_res_pkg;                     // from multiplatformResources { resourcesPackage = ... }
     std::string moko_res_class;                   // from multiplatformResources { resourcesClassName = ... }
+    std::string moko_res_dir;                     // from resourcesSourceSets.named("commonMain") { setSrcDirs(...) }
+    std::vector<SqlDelightDbSpec> sqldelight_dbs; // from sqldelight { databases { create(...) } }
+    std::map<std::string, NamedConfigSpec> named_configs; // from configurations.create(...) / by configurations.creating
+    std::vector<ManagedTaskDecl> managed_tasks;           // from tasks.registering(CustomTask::class)
+    std::vector<FilteredConfigRule> filtered_configs;     // from val x = cfg.elements.map { ... filter { ... } }
+    std::vector<ZipExtractRule> zip_extracts;             // from register<Sync|Copy> { from(cfg.files...zipTree) }
+    std::vector<RepackJarRule> repack_jars;               // from tasks.registering(Jar::class) { from(zipTree) }
+    std::string jlink_modules;                            // from val jlinkModules = "..."
+    std::vector<std::string> pkg_lib_excludes;            // from prepareRelease into("lib") { exclude(...) }
     std::vector<std::string> res_values;          // "type|name|value" from defaultConfig / active flavor / buildTypes
     std::vector<std::string> product_flavors;     // declared productFlavors in order
     std::string active_flavor;                    // selected flavor (from --variant or first declared flavor)
@@ -139,6 +150,10 @@ struct LoadedProject {
     std::map<std::string, std::string> local_properties;
     std::map<std::string, VersionCatalog> catalogs; // name -> catalog
     std::vector<MavenRepo> repos;
+    std::vector<IvyRepoSpec> ivy_repos;             // from ivy(url) { patternLayout { artifact(...) } }
+    std::vector<std::string> build_logic_java_dirs; // buildSrc / includeBuild src/main/java dirs
+    std::vector<std::string> build_logic_deps;      // library deps declared by buildSrc / includeBuild (e.g. ASM)
+    std::set<std::string> build_logic_task_classes; // FQCNs of @TaskAction classes found in build_logic_java_dirs
     std::map<std::string, LoadedModule> modules;    // path -> module
     std::vector<fs::path> input_files;              // all parsed build/toml/prop files for staleness hashing
 
@@ -523,7 +538,7 @@ inline std::string find_string_assign(const std::string& body, const std::string
                 while (num_end < body.size() && std::isdigit(static_cast<unsigned char>(body[num_end]))) ++num_end;
                 if (num_end > q) return body.substr(q, num_end - q);
             } else if (body.compare(p, 4, ".set") == 0) {
-                auto args = extract_call_args(body.substr(p), "set");
+                auto args = extract_call_args(body.substr(p + 1), "set");
                 if (!args.empty()) {
                     auto qs = extract_quoted_strings(args[0]);
                     if (!qs.empty()) return qs[0];
@@ -1275,7 +1290,8 @@ inline void parse_build_script_into_module(
     const fs::path& root_dir,
     const std::map<std::string, VersionCatalog>& catalogs,
     LoadedModule& mod,
-    const std::map<std::string, DepHelperSpec>& dep_helpers = {}
+    const std::map<std::string, DepHelperSpec>& dep_helpers = {},
+    const std::set<std::string>& known_task_classes = {}
 ) {
     std::string src = pl_strip_comments(raw_src);
 
@@ -1310,6 +1326,15 @@ inline void parse_build_script_into_module(
                     size_t rp = (lp != std::string::npos) ? find_matching_delim(src, lp, '(', ')') : std::string::npos;
                     if (rp != std::string::npos) {
                         list_vars[vname] = extract_quoted_strings(src.substr(lp + 1, rp - lp - 1));
+                    }
+                } else if (rhs_line.rfind("when", 0) == 0) {
+                    size_t wlb = src.find('{', rhs_s);
+                    size_t wrb = (wlb != std::string::npos) ? find_matching_delim(src, wlb, '{', '}') : std::string::npos;
+                    if (wrb != std::string::npos) {
+                        std::string evaluated;
+                        if (try_eval_host_os_when(src.substr(wlb + 1, wrb - wlb - 1), evaluated) && !evaluated.empty()) {
+                            str_vars[vname] = evaluated;
+                        }
                     }
                 } else if (rhs_line.rfind("run", 0) == 0 && (rhs_line.find("os.name") != std::string::npos ||
                            (nl != std::string::npos && src.substr(rhs_s, std::min<size_t>(400, src.size() - rhs_s)).find("windows-x64") != std::string::npos))) {
@@ -1651,11 +1676,27 @@ inline void parse_build_script_into_module(
     }
     // 7. Copy/Sync tasks (e.g. prepareRelease) for dynamic `spinel package`
     parse_copy_tasks(src, root_dir, mod.dir, path_vars, list_vars, mod);
-    // 8. multiplatformResources { resourcesPackage = ...; resourcesClassName = ... }
+    // 8. multiplatformResources { resourcesPackage = ...; resourcesClassName = ...; resourcesSourceSets... }
     for (const auto& mblk : extract_blocks(src, "multiplatformResources")) {
         if (mod.moko_res_pkg.empty()) mod.moko_res_pkg = find_string_assign(mblk, "resourcesPackage");
         if (mod.moko_res_class.empty()) mod.moko_res_class = find_string_assign(mblk, "resourcesClassName");
+        if (mod.moko_res_dir.empty()) {
+            for (const auto& sarg : extract_call_args(mblk, "setSrcDirs", true)) {
+                auto largs = extract_call_args(sarg, "listOf");
+                std::string inner = largs.empty() ? sarg : largs[0];
+                fs::path mp_dir = resolve_dsl_path_expr(inner, root_dir, mod.dir, path_vars);
+                if (!mp_dir.empty()) { mod.moko_res_dir = mp_dir.string(); break; }
+            }
+        }
     }
+    // 8b. SQLDelight databases, named configurations, packaging meta, and generic managed/archive tasks
+    parse_sqldelight_dbs(src, root_dir, mod.dir, catalogs, mod.sqldelight_dbs);
+    parse_named_configurations(src, catalogs, str_vars, mod.named_configs);
+    parse_packaging_meta_from_script(src, mod.jlink_modules, mod.pkg_lib_excludes);
+    parse_managed_and_packaging_tasks(
+        src, root_dir, mod.dir, path_vars, mod.named_configs, known_task_classes,
+        mod.managed_tasks, mod.filtered_configs, mod.zip_extracts, mod.repack_jars
+    );
     // 9. Exported filtered Jar artifacts: `val apiJar by tasks.registering(Jar::class) { ... exclude(...) }`
     //    paired with `artifacts { add("bridgeApiElements", apiJar) }`
     {
@@ -1897,11 +1938,13 @@ inline LoadedProject load_gradle_project(
         for (const auto& drm : extract_blocks(eff, "dependencyResolutionManagement")) {
             for (const auto& rblk : extract_blocks(drm, "repositories")) {
                 parse_repos_block(rblk, proj.repos);
+                parse_ivy_repos_from_block(rblk, proj.ivy_repos);
             }
         }
         if (proj.repos.empty()) {
             for (const auto& rblk : extract_blocks(eff, "repositories")) {
                 parse_repos_block(rblk, proj.repos);
+                parse_ivy_repos_from_block(rblk, proj.ivy_repos);
             }
         }
 
@@ -1977,6 +2020,44 @@ inline LoadedProject load_gradle_project(
     std::vector<fs::path> build_logic_roots = { proj.root_dir / "buildSrc" };
     for (const auto& ib : included_builds) build_logic_roots.push_back(ib);
     for (const auto& bl_root : build_logic_roots) {
+        // Discover Java @TaskAction classes + build-logic Maven deps (e.g. ASM) dynamically
+        fs::path bl_java = bl_root / "src" / "main" / "java";
+        if (fs::is_directory(bl_java)) {
+            proj.build_logic_java_dirs.push_back(bl_java.string());
+            for (const auto& e : fs::recursive_directory_iterator(bl_java)) {
+                if (!e.is_regular_file() || e.path().extension() != ".java") continue;
+                proj.input_files.push_back(e.path());
+                std::string jsrc = pl_read_file(e.path());
+                if (jsrc.find("@TaskAction") == std::string::npos) continue;
+                std::string pkg;
+                size_t pp = jsrc.find("package ");
+                if (pp != std::string::npos) {
+                    size_t sc = jsrc.find(';', pp + 8);
+                    if (sc != std::string::npos) pkg = pl_trim(jsrc.substr(pp + 8, sc - (pp + 8)));
+                }
+                std::string stem = e.path().stem().string();
+                if (!stem.empty()) {
+                    proj.build_logic_task_classes.insert(pkg.empty() ? stem : (pkg + "." + stem));
+                }
+            }
+        }
+        fs::path bl_gradle = fs::is_regular_file(bl_root / "build.gradle.kts")
+                           ? (bl_root / "build.gradle.kts") : (bl_root / "build.gradle");
+        if (fs::is_regular_file(bl_gradle)) {
+            proj.input_files.push_back(bl_gradle);
+            LoadedModule bl_tmp;
+            bl_tmp.dir = bl_root;
+            parse_build_script_into_module(pl_read_file(bl_gradle), proj.root_dir, proj.catalogs, bl_tmp, dep_helpers);
+            for (const auto& bd : bl_tmp.maven_deps) {
+                if (bd.version.empty()) continue;
+                // Skip Gradle/Kotlin plugin jars; keep pure JVM runtime libraries needed by @TaskAction classes
+                if (bd.group == "org.jetbrains.kotlin" || bd.group.rfind("com.android.tools.build", 0) == 0) continue;
+                std::string c = bd.coord();
+                if (std::find(proj.build_logic_deps.begin(), proj.build_logic_deps.end(), c) == proj.build_logic_deps.end()) {
+                    proj.build_logic_deps.push_back(c);
+                }
+            }
+        }
         fs::path build_src_kt = bl_root / "src" / "main" / "kotlin";
         if (!fs::is_directory(build_src_kt)) continue;
         for (const auto& e : fs::recursive_directory_iterator(build_src_kt)) {
@@ -2040,16 +2121,16 @@ inline LoadedProject load_gradle_project(
                     : (mod.dir / "build.gradle");
         if (fs::is_regular_file(bf)) {
             proj.input_files.push_back(bf);
-            parse_build_script_into_module(pl_read_file(bf), proj.root_dir, proj.catalogs, mod, dep_helpers);
+            parse_build_script_into_module(pl_read_file(bf), proj.root_dir, proj.catalogs, mod, dep_helpers, proj.build_logic_task_classes);
             // Apply any referenced buildSrc convention plugins (so compileSdk/minSdk/jvmTarget/common deps/compiler args propagate)
             std::vector<std::string> applied_plugins = mod.plugins;
             for (const auto& pid : applied_plugins) {
                 auto cit = convention_scripts.find(pid);
                 if (cit != convention_scripts.end()) {
-                    parse_build_script_into_module(cit->second, proj.root_dir, proj.catalogs, mod, dep_helpers);
+                    parse_build_script_into_module(cit->second, proj.root_dir, proj.catalogs, mod, dep_helpers, proj.build_logic_task_classes);
                     for (const auto& [hname, hbody] : convention_helpers) {
                         if (cit->second.find(hname + "(") != std::string::npos) {
-                            parse_build_script_into_module(hbody, proj.root_dir, proj.catalogs, mod, dep_helpers);
+                            parse_build_script_into_module(hbody, proj.root_dir, proj.catalogs, mod, dep_helpers, proj.build_logic_task_classes);
                         }
                     }
                 }

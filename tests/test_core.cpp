@@ -584,6 +584,143 @@ tasks.register<Sync>("prepareRelease") {
     CHECK(dm.copy_rules.size() == 2 && dm.copy_rules[1].into_rel == "res",
           "register<Sync> and for-loop resDirs copy rules parsed");
 
+    // 7. Sprint 1 & 2 DSL: MOKO resourcesSourceSets, SQLDelight DBs, Ivy repos, named configs, packaging meta
+    std::vector<spinel::IvyRepoSpec> ivys;
+    spinel::parse_ivy_repos_from_block(R"(
+ivy(url = "https://github.com/Chimahon/aniyomi-mpv-lib/releases/download") {
+    patternLayout { artifact("[revision]/mpv-desktop-[classifier].[ext]") }
+    content { includeModule("io.github.chimahon", "mpv-desktop") }
+}
+)", ivys);
+    CHECK(ivys.size() == 1 && ivys[0].include_module == "mpv-desktop" &&
+          ivys[0].wire_spec().find("ivy:https://") == 0,
+          "ivy patternLayout repo parsed");
+
+    spinel::LoadedModule sq_mod;
+    sq_mod.path = ":desktop:bridges:data";
+    sq_mod.dir = tmp;
+    spinel::parse_build_script_into_module(R"(
+sqldelight {
+    databases {
+        create("Database") {
+            packageName.set("tachiyomi.data")
+            dialect("app.cash.sqldelight:sqlite-3-38-dialect:2.3.2")
+            srcDirs.from(mihonDir().resolve("data/src/main/sqldelight"))
+        }
+    }
+}
+multiplatformResources {
+    resourcesPackage.set("tachiyomi.i18n")
+    resourcesSourceSets.named("commonMain") {
+        setSrcDirs(listOf(mihonDir().resolve("i18n/src/commonMain/moko-resources")))
+    }
+}
+val mpvNative by configurations.creating { isTransitive = false }
+dependencies {
+    add("mpvNative", "io.github.chimahon:mpv-desktop:1.0:windows-x86_64@zip")
+}
+val jlinkModules = "java.base,java.desktop,java.sql"
+tasks.register<Sync>("prepareRelease") {
+    from(main.runtimeDependencyFiles!!) {
+        into("lib")
+        exclude("android-shims*.jar", "icu4j-*.jar")
+    }
+}
+)", tmp, cats2, sq_mod, helpers);
+    CHECK(sq_mod.sqldelight_dbs.size() == 1 && sq_mod.sqldelight_dbs[0].name == "Database" &&
+          sq_mod.sqldelight_dbs[0].package_name == "tachiyomi.data",
+          "sqldelight database block parsed");
+    CHECK(sq_mod.moko_res_pkg == "tachiyomi.i18n" &&
+          !sq_mod.moko_res_dir.empty() && sq_mod.moko_res_dir.find("moko-resources") != std::string::npos,
+          "MOKO resourcesPackage.set() and resourcesSourceSets setSrcDirs parsed");
+    CHECK(sq_mod.named_configs.count("mpvNative") == 1 && !sq_mod.named_configs["mpvNative"].transitive &&
+          sq_mod.named_configs["mpvNative"].deps.size() == 1,
+          "named configuration + add() parsed");
+    CHECK(sq_mod.jlink_modules == "java.base,java.desktop,java.sql" && sq_mod.pkg_lib_excludes.size() == 2,
+          "jlinkModules and prepareRelease lib excludes parsed");
+
+    // 8. Fully dynamic ManagedTaskDecl, FilteredConfigRule, ZipExtractRule, RepackJarRule, and host-OS when
+    std::set<std::string> known_tasks = {"example.build.GenStubsTask", "example.build.PatchLibTask"};
+    spinel::LoadedModule dyn_mod;
+    dyn_mod.path = ":desktop:app";
+    dyn_mod.dir = tmp;
+    spinel::parse_build_script_into_module(R"(
+import example.build.GenStubsTask
+import example.build.PatchLibTask
+
+val osClassifier = when {
+    osName.contains("win") -> "win-x64"
+    osName.contains("mac") -> "mac-arm64"
+    else -> "linux-x64"
+}
+val patchCfg = configurations.create("patchCfg") { isTransitive = false }
+val overrideCfg = configurations.create("overrideCfg")
+val nativeZipCfg by configurations.creating { isTransitive = false }
+val stripCfg = configurations.create("stripCfg") { isTransitive = false }
+dependencies {
+    add("patchCfg", "com.example:foo:1.0")
+    add("overrideCfg", "com.example:bar:2.0")
+    add(nativeZipCfg.name, "com.example:native:1.0:$osClassifier@zip")
+    add("stripCfg", "com.example:big:3.0")
+}
+val genStubs by tasks.registering(GenStubsTask::class) {
+    rootDirProp.set(rootDir)
+    outputDir.set(layout.buildDirectory.dir("generated/stubs"))
+}
+tasks.named("compileKotlinJvm") { dependsOn(genStubs) }
+
+val patchFoo by tasks.registering(PatchLibTask::class) {
+    inputJar.fileProvider(patchCfg.elements.map { elems ->
+        elems.single { it.asFile.name.startsWith("foo-") }.asFile
+    })
+    outputJar.set(layout.buildDirectory.file("generated/foo-patched.jar"))
+}
+val overrideFiles = overrideCfg.elements.map { elems ->
+    elems.map { it.asFile }.filter {
+        it.name.startsWith("bar-") && !it.name.startsWith("bar-old-")
+    }
+}
+val nativeOutDir = layout.buildDirectory.dir("native-zip")
+val extractNative = tasks.register<Sync>("extractNative") {
+    from(nativeZipCfg.files.map { zipTree(it) }) {
+        include("*.dll", "*.so")
+        eachFile { path = name }
+    }
+    into(nativeOutDir)
+}
+val stripBig by tasks.registering(Jar::class) {
+    val bigJar = stripCfg.files.single { it.name.startsWith("big-") }
+    destinationDirectory.set(layout.buildDirectory.dir("stripped-big"))
+    from(zipTree(bigJar)) { exclude("unused/**") }
+}
+tasks.register<Sync>("prepareRelease") {
+    from(overrideFiles) { into("lib-first") }
+    from(patchFoo.map { it.outputJar.get().asFile }) { into("lib-first") }
+    from(stripBig.map { it.archiveFile }) { into("lib") }
+}
+)", tmp, cats2, dyn_mod, helpers, known_tasks);
+    CHECK(dyn_mod.managed_tasks.size() == 2, "both custom ManagedTaskDecls parsed dynamically");
+    CHECK(dyn_mod.managed_tasks[0].pre_compile && dyn_mod.managed_tasks[0].output_is_dir,
+          "compileKotlinJvm dependsOn wires pre_compile managed task");
+    CHECK(dyn_mod.managed_tasks[1].pre_package && dyn_mod.managed_tasks[1].into_rel == "lib-first" &&
+          dyn_mod.managed_tasks[1].config_inputs.count("inputJar") == 1 &&
+          dyn_mod.managed_tasks[1].config_inputs["inputJar"].match_prefix == "foo-",
+          "fileProvider selector + prepareRelease into(lib-first) wired dynamically");
+    CHECK(dyn_mod.filtered_configs.size() == 1 && dyn_mod.filtered_configs[0].into_rel == "lib-first" &&
+          dyn_mod.filtered_configs[0].include_prefixes.size() == 1 && dyn_mod.filtered_configs[0].exclude_prefixes.size() == 1,
+          "filtered named-config rule parsed and wired to lib-first");
+    CHECK(dyn_mod.zip_extracts.size() == 1 && dyn_mod.zip_extracts[0].config_name == "nativeZipCfg" &&
+          dyn_mod.zip_extracts[0].flatten && dyn_mod.zip_extracts[0].includes.size() == 2,
+          "zipTree Sync extraction task parsed dynamically");
+    CHECK(dyn_mod.repack_jars.size() == 1 && dyn_mod.repack_jars[0].into_rel == "lib" &&
+          dyn_mod.repack_jars[0].match_prefix == "big-" && dyn_mod.repack_jars[0].excludes.size() == 1,
+          "Jar repack/strip task parsed and wired dynamically");
+    CHECK(dyn_mod.named_configs["nativeZipCfg"].deps.size() == 1 &&
+          (dyn_mod.named_configs["nativeZipCfg"].deps[0].find("win-x64") != std::string::npos ||
+           dyn_mod.named_configs["nativeZipCfg"].deps[0].find("linux-x64") != std::string::npos ||
+           dyn_mod.named_configs["nativeZipCfg"].deps[0].find("mac-arm64") != std::string::npos),
+          "host-OS when expression evaluated into named config dep");
+
     fs::remove_all(tmp, ec);
 }
 

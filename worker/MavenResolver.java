@@ -29,18 +29,24 @@ public final class MavenResolver {
         public final boolean fromKmpRedirect;
         public final boolean transitive;
         public final String ext;
+        public final String classifier;
         public final Set<String> exclusions;
 
         public Coord(String group, String artifact, String version, boolean isPlatform, Set<String> exclusions) {
-            this(group, artifact, version, isPlatform, false, true, "", exclusions);
+            this(group, artifact, version, isPlatform, false, true, "", "", exclusions);
         }
 
         public Coord(String group, String artifact, String version, boolean isPlatform, boolean fromKmpRedirect, Set<String> exclusions) {
-            this(group, artifact, version, isPlatform, fromKmpRedirect, true, "", exclusions);
+            this(group, artifact, version, isPlatform, fromKmpRedirect, true, "", "", exclusions);
         }
 
         public Coord(String group, String artifact, String version, boolean isPlatform, boolean fromKmpRedirect,
                      boolean transitive, String ext, Set<String> exclusions) {
+            this(group, artifact, version, isPlatform, fromKmpRedirect, transitive, ext, "", exclusions);
+        }
+
+        public Coord(String group, String artifact, String version, boolean isPlatform, boolean fromKmpRedirect,
+                     boolean transitive, String ext, String classifier, Set<String> exclusions) {
             this.group = group;
             this.artifact = artifact;
             this.version = version == null ? "" : version;
@@ -48,6 +54,7 @@ public final class MavenResolver {
             this.fromKmpRedirect = fromKmpRedirect;
             this.transitive = transitive;
             this.ext = ext == null ? "" : ext;
+            this.classifier = classifier == null ? "" : classifier;
             this.exclusions = exclusions == null ? Collections.emptySet() : exclusions;
         }
 
@@ -65,10 +72,35 @@ public final class MavenResolver {
         public int downloaded = 0;
     }
 
+    private static final class IvyRepo {
+        final String baseUrl;
+        final String pattern;
+        final String includeGa;
+        IvyRepo(String baseUrl, String pattern, String includeGa) {
+            this.baseUrl = baseUrl.endsWith("/") ? baseUrl : (baseUrl + "/");
+            this.pattern = pattern;
+            this.includeGa = includeGa == null ? "" : includeGa;
+        }
+        boolean matches(String g, String a) {
+            return includeGa.isEmpty() || includeGa.equals(":") || includeGa.equals(g + ":" + a);
+        }
+        String expand(String g, String a, String v, String classifier, String ext) {
+            return baseUrl + pattern
+                    .replace("[organisation]", g)
+                    .replace("[organization]", g)
+                    .replace("[module]", a)
+                    .replace("[artifact]", a)
+                    .replace("[revision]", v)
+                    .replace("[classifier]", classifier == null ? "" : classifier)
+                    .replace("[ext]", ext == null ? "jar" : ext);
+        }
+    }
+
     private final List<Path> gradleFiles21Dirs = new ArrayList<>();
     private final Path m2Dir;
     private final Path spinelModulesDir;
     private final List<String> repoUrls;
+    private final List<IvyRepo> ivyRepos = new ArrayList<>();
     private final boolean offline;
     private final HttpClient http;
 
@@ -86,7 +118,13 @@ public final class MavenResolver {
     public MavenResolver(Path spinelHome, List<String> repoUrls, boolean offline, boolean isolatedCacheOnly) {
         this.repoUrls = new ArrayList<>();
         for (String u : repoUrls) {
-            if (u != null && (u.startsWith("http://") || u.startsWith("https://"))) {
+            if (u == null) continue;
+            if (u.startsWith("ivy:")) {
+                String[] parts = u.substring(4).split("\\|", -1);
+                if (parts.length >= 2 && !parts[0].isEmpty() && !parts[1].isEmpty()) {
+                    ivyRepos.add(new IvyRepo(parts[0], parts[1], parts.length >= 3 ? parts[2] : ""));
+                }
+            } else if (u.startsWith("http://") || u.startsWith("https://")) {
                 this.repoUrls.add(u.endsWith("/") ? u : (u + "/"));
             }
         }
@@ -156,14 +194,30 @@ public final class MavenResolver {
             return sFile;
         }
 
-        // 4. Download over HTTPS into Spinel's modules-2 cache
+        // 4. Download over HTTPS into Spinel's modules-2 cache (Maven repos, then Ivy patternLayout repos)
         if (!offline) {
             for (String repo : repoUrls) {
                 String url = repo + relPath;
                 if (downloadTo(url, sFile)) {
                     fileCache.put(key, sFile);
-                    if (stats != null && (fileName.endsWith(".jar") || fileName.endsWith(".aar"))) stats.downloaded++;
+                    if (stats != null && (fileName.endsWith(".jar") || fileName.endsWith(".aar") || fileName.endsWith(".zip"))) stats.downloaded++;
                     return sFile;
+                }
+            }
+            if (!ivyRepos.isEmpty()) {
+                int dot = fileName.lastIndexOf('.');
+                String ext = (dot > 0) ? fileName.substring(dot + 1) : "jar";
+                String stem = (dot > 0) ? fileName.substring(0, dot) : fileName;
+                String prefix = artifact + "-" + version + "-";
+                String cls = stem.startsWith(prefix) ? stem.substring(prefix.length()) : "";
+                for (IvyRepo ir : ivyRepos) {
+                    if (!ir.matches(group, artifact)) continue;
+                    String url = ir.expand(group, artifact, version, cls, ext);
+                    if (downloadTo(url, sFile)) {
+                        fileCache.put(key, sFile);
+                        if (stats != null) stats.downloaded++;
+                        return sFile;
+                    }
                 }
             }
         }
@@ -218,7 +272,8 @@ public final class MavenResolver {
         final Map<String, String> constraints = new HashMap<>();      // GMM dependencyConstraints (apply if selected)
         final Map<String, Boolean> resolvedModuleFlag = new HashMap<>();
         final Map<String, String> variantFileName = new HashMap<>();  // ga -> resolved .module file name
-        final Map<String, String> forcedExt = new HashMap<>();        // ga -> explicit @aar/@jar extension
+        final Map<String, String> forcedExt = new HashMap<>();        // ga -> explicit @aar/@jar/@zip extension
+        final Map<String, String> forcedClassifier = new HashMap<>(); // ga -> explicit classifier (e.g. windows-x86_64)
         final Map<String, Set<String>> activeExclusions = new HashMap<>();
         final Set<String> globalExclusions = new HashSet<>();
         final Set<String> visitedBoms = new HashSet<>();
@@ -285,15 +340,21 @@ public final class MavenResolver {
 
     private void enqueueNode(GraphState st, String group, String artifact, String ver, boolean fromKmpRedirect,
                              boolean transitive, String ext, Set<String> exclusions) {
+        enqueueNode(st, group, artifact, ver, fromKmpRedirect, transitive, ext, "", exclusions);
+    }
+
+    private void enqueueNode(GraphState st, String group, String artifact, String ver, boolean fromKmpRedirect,
+                             boolean transitive, String ext, String classifier, Set<String> exclusions) {
         if (isExcluded(st.globalExclusions, group, artifact)) return;
         String ga = group + ":" + artifact;
         String effVer = applyConstraint(st, ga, ver);
         if (effVer == null || effVer.isEmpty()) return;
         if (ext != null && !ext.isEmpty()) st.forcedExt.put(ga, ext);
+        if (classifier != null && !classifier.isEmpty()) st.forcedClassifier.put(ga, classifier);
         if (shouldReplaceVersion(st.selectedVer.get(ga), effVer)) {
             st.selectedVer.put(ga, effVer);
             st.activeExclusions.put(ga, exclusions == null ? Collections.emptySet() : exclusions);
-            st.queue.add(new Coord(group, artifact, effVer, false, fromKmpRedirect, transitive, ext, exclusions));
+            st.queue.add(new Coord(group, artifact, effVer, false, fromKmpRedirect, transitive, ext, classifier, exclusions));
         }
     }
 
@@ -305,9 +366,9 @@ public final class MavenResolver {
             String expKey = cur.ga() + ":" + activeVer + (cur.transitive ? "" : ":notrans");
             if (!st.expanded.add(expKey)) continue;
 
-            if (!cur.transitive) {
+            if (!cur.transitive && !cur.ext.isEmpty()) {
                 st.resolvedModuleFlag.put(cur.ga(), true);
-                if (!cur.ext.isEmpty()) st.forcedExt.put(cur.ga(), cur.ext);
+                st.forcedExt.put(cur.ga(), cur.ext);
                 continue;
             }
 
@@ -323,7 +384,7 @@ public final class MavenResolver {
                     if (parts.length >= 2) {
                         String rg = parts[0], ra = parts[1];
                         String rv = (parts.length >= 3 && !parts[2].isEmpty()) ? parts[2] : activeVer;
-                        enqueueNode(st, rg, ra, rv, true, cur.exclusions);
+                        enqueueNode(st, rg, ra, rv, true, cur.transitive, "", "", cur.exclusions);
                         st.resolvedModuleFlag.put(cur.ga(), false); // umbrella has no jar itself
                         st.variantFileName.remove(cur.ga());
                         continue;
@@ -333,6 +394,8 @@ public final class MavenResolver {
                 st.resolvedModuleFlag.put(cur.ga(), hasFile);
                 if (hasFile) st.variantFileName.put(cur.ga(), mv.fileName);
                 else st.variantFileName.remove(cur.ga());
+
+                if (!cur.transitive) continue;
 
                 for (Coord dep : mv.deps) {
                     if (isExcluded(cur.exclusions, dep.group, dep.artifact)) continue;
@@ -347,6 +410,11 @@ public final class MavenResolver {
                     mergedExc.addAll(dep.exclusions);
                     enqueueNode(st, dep.group, dep.artifact, dv, false, mergedExc);
                 }
+                continue;
+            }
+
+            if (!cur.transitive) {
+                st.resolvedModuleFlag.put(cur.ga(), true);
                 continue;
             }
 
@@ -403,7 +471,7 @@ public final class MavenResolver {
                 st.pendingVersionless.add(r);
                 continue;
             }
-            enqueueNode(st, r.group, r.artifact, v, false, r.transitive, r.ext, r.exclusions);
+            enqueueNode(st, r.group, r.artifact, v, false, r.transitive, r.ext, r.classifier, r.exclusions);
         }
         return st;
     }
@@ -476,12 +544,17 @@ public final class MavenResolver {
             final String ver = e.getValue();
             final String cachedFile = st.variantFileName.get(ga);
             final String fExt = st.forcedExt.get(ga);
+            final String fCls = st.forcedClassifier.get(ga);
             futures.add(dlPool.submit(() -> {
                 int col = ga.indexOf(':');
                 String g = ga.substring(0, col);
                 String a = ga.substring(col + 1);
                 Path art = null;
-                if (fExt != null && !fExt.isEmpty()) {
+                if (fCls != null && !fCls.isEmpty()) {
+                    String extUse = (fExt != null && !fExt.isEmpty()) ? fExt : "jar";
+                    art = locateFile(g, a, ver, a + "-" + ver + "-" + fCls + "." + extUse, res);
+                }
+                if (art == null && fExt != null && !fExt.isEmpty()) {
                     art = locateFile(g, a, ver, a + "-" + ver + "." + fExt, res);
                     if (art == null && fExt.equals("aar")) {
                         // Some KMP Android variants publish `<artifact>-release.aar` or `<artifact>.aar`

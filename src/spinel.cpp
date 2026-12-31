@@ -1523,6 +1523,7 @@ int main(int argc, char** argv) {
                             std::string fn = it->path().filename().string();
                             if (fn == "res" || fn == "assets" || fn == "resources" ||
                                 (lm.view_binding_enabled && fn == "data_binding_base_class_source_out") ||
+                                (!lm.sqldelight_dbs.empty() && fn == "sqldelight") ||
                                 !spinel::is_generated_dir_for_active_variant(fn, variant, lm.active_flavor, lm.product_flavors)) {
                                 it.disable_recursion_pending();
                             }
@@ -1622,7 +1623,15 @@ int main(int argc, char** argv) {
     for (const auto& mp : topo.order) {
         if (!target_mods.empty() && !target_mods.count(mp)) continue;
         const Module& m = mods.at(mp);
-        if (m.sources.empty() && m.java_sources.empty() && m.sqldelight_tasks.empty()) continue;
+        bool has_codegen_srcs = false;
+        if (native_proj.modules.count(mp)) {
+            const auto& clm = native_proj.modules.at(mp);
+            if (!clm.moko_res_pkg.empty() || !clm.sqldelight_dbs.empty()) has_codegen_srcs = true;
+            for (const auto& mt : clm.managed_tasks) {
+                if (mt.pre_compile) { has_codegen_srcs = true; break; }
+            }
+        }
+        if (m.sources.empty() && m.java_sources.empty() && m.sqldelight_tasks.empty() && !has_codegen_srcs) continue;
         int w = 0;
         for (const auto& d : m.deps) {
             auto wit = mod_wave.find(d);
@@ -1862,7 +1871,8 @@ int main(int argc, char** argv) {
         if (native_proj.modules.count(mp)) {
             const auto& lm = native_proj.modules.at(mp);
             if (!lm.moko_res_pkg.empty()) {
-                fs::path moko_in = lm.dir / "src" / "commonMain" / "moko-resources";
+                fs::path moko_in = !lm.moko_res_dir.empty() ? fs::path(lm.moko_res_dir)
+                                                            : (lm.dir / "src" / "commonMain" / "moko-resources");
                 fs::path gen_root = lm.dir / "build" / "generated" / "moko-resources";
                 bool has_gen_kt = false;
                 std::error_code ec;
@@ -1877,6 +1887,7 @@ int main(int argc, char** argv) {
                                        : (!lm.kmp_jvm_target_name.empty() ? (lm.kmp_jvm_target_name + "Main") : "jvmMain");
                     fs::path out_common = gen_root / "commonMain" / "src";
                     fs::path out_target = gen_root / t_frag / "src";
+                    fs::path out_res = gen_root / t_frag / "res";
                     std::vector<std::string> creq = {
                         "ENGINE=MOKO_RES",
                         "PKG=" + lm.moko_res_pkg,
@@ -1884,9 +1895,9 @@ int main(int argc, char** argv) {
                         std::string("TARGET=") + (is_android_m ? "android" : "jvm"),
                         "IN_DIR=" + moko_in.string(),
                         "OUT_COMMON=" + out_common.string(),
-                        "OUT_TARGET=" + out_target.string()
+                        "OUT_TARGET=" + out_target.string(),
+                        "OUT_RES=" + out_res.string()
                     };
-                    if (is_android_m) creq.push_back("OUT_RES=" + (gen_root / "androidMain" / "res").string());
                     RpcResult cr = worker_rpc(port, "CODEGEN", creq, !verbose);
                     if (cr.code == 0) {
                         for (const auto& d : {out_common, out_target}) {
@@ -1900,6 +1911,49 @@ int main(int argc, char** argv) {
                         if (verbose) {
                             std::lock_guard<std::mutex> lk(io_mu);
                             std::cout << "  [codegen] " << mp << " " << cr.header_line << "\n";
+                        }
+                    }
+                }
+            }
+            // Run any pre-compile managed DefaultTask @TaskAction declarations (wired via compileKotlin* dependsOn)
+            for (const auto& mt : lm.managed_tasks) {
+                if (!mt.pre_compile || mt.class_name.empty()) continue;
+                std::error_code ec;
+                bool has_out = false;
+                if (!mt.output_path.empty()) {
+                    if (mt.output_is_dir && fs::is_directory(mt.output_path, ec)) {
+                        for (const auto& e : fs::recursive_directory_iterator(mt.output_path, ec)) {
+                            if (!ec && e.is_regular_file(ec) &&
+                                (spinel::ends_with_ci(e.path().string(), ".kt") || spinel::ends_with_ci(e.path().string(), ".java"))) {
+                                has_out = true;
+                                break;
+                            }
+                        }
+                    } else if (!mt.output_is_dir && fs::is_regular_file(mt.output_path, ec)) {
+                        has_out = true;
+                    }
+                }
+                if (!has_out && !native_proj.build_logic_java_dirs.empty() && require_worker()) {
+                    std::vector<std::string> mreq = {
+                        "SPINEL_HOME=" + default_cache_root().string(),
+                        "CLASS=" + mt.class_name
+                    };
+                    if (offline) mreq.push_back("OFFLINE=1");
+                    for (const auto& r : native_proj.repos) if (!r.url.empty()) mreq.push_back("REPO=" + r.url);
+                    for (const auto& sd : native_proj.build_logic_java_dirs) mreq.push_back("SRC_DIR=" + sd);
+                    for (const auto& bd : native_proj.build_logic_deps) mreq.push_back("DEP=" + bd);
+                    for (const auto& [pk, pv] : mt.props) mreq.push_back("PROP=" + pk + "=" + pv);
+                    RpcResult mr = worker_rpc(port, "RUN_MANAGED_TASK", mreq, !verbose);
+                    if (verbose) {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        std::cout << "  [managed-task] " << mp << " " << mt.var_name << " -> " << mr.header_line << "\n";
+                    }
+                }
+                if (mt.output_is_dir && !mt.output_path.empty() && fs::is_directory(mt.output_path, ec)) {
+                    for (const auto& e : fs::recursive_directory_iterator(mt.output_path, ec)) {
+                        if (!ec && e.is_regular_file(ec) &&
+                            (spinel::ends_with_ci(e.path().string(), ".kt") || spinel::ends_with_ci(e.path().string(), ".java"))) {
+                            live_srcs.push_back(e.path().string());
                         }
                     }
                 }
@@ -1974,15 +2028,92 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Dynamically include any SQLDelight-generated .kt sources under build/generated/sqldelight
-        std::vector<std::string> sqld_kt = find_sqldelight_kt_sources(m.build_dir);
+        // Run Gradle-free SQLDelight codegen into Spinel's isolated mod_out/gen-sqldelight (never pollutes Gradle's build/generated)
+        std::vector<std::string> sqld_kt;
+        bool spinel_owns_sqldelight = false;
+        if (native_proj.modules.count(mp)) {
+            const auto& lm = native_proj.modules.at(mp);
+            if (!lm.sqldelight_dbs.empty()) {
+                std::error_code ec;
+                std::string sq_ver = "2.2.1";
+                for (const auto& [_cn, cat] : native_proj.catalogs) {
+                    if (auto vit = cat.versions.find("sqldelight"); vit != cat.versions.end() && !vit->second.empty()) {
+                        sq_ver = vit->second;
+                        break;
+                    }
+                }
+                bool all_ok = true;
+                std::vector<std::string> gen_sq_kt;
+                for (const auto& db : lm.sqldelight_dbs) {
+                    std::vector<fs::path> sq_dirs;
+                    for (const auto& sd : db.src_dirs) if (fs::is_directory(sd, ec)) sq_dirs.push_back(sd);
+                    if (sq_dirs.empty()) continue;
+                    fs::path db_out = mod_out / "gen-sqldelight" / db.name;
+                    fs::path sq_sig_file = db_out / ".sqldelight.sig";
+                    std::string sq_sig = spinel::compute_codegen_inputs_sig(sq_dirs, {}, {"sqld-v2", sq_ver, db.name, db.package_name, db.dialect_coord});
+                    bool cache_hit = false;
+                    if (fs::is_regular_file(sq_sig_file, ec) && fs::is_directory(db_out, ec)) {
+                        std::ifstream sifs(sq_sig_file);
+                        std::string prev_s;
+                        if (std::getline(sifs, prev_s) && prev_s == sq_sig) {
+                            for (const auto& e : fs::recursive_directory_iterator(db_out, ec)) {
+                                if (!ec && e.is_regular_file(ec) && e.path().extension() == ".kt") {
+                                    gen_sq_kt.push_back(e.path().string());
+                                    cache_hit = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!cache_hit && require_worker()) {
+                        fs::remove_all(db_out, ec);
+                        fs::create_directories(db_out, ec);
+                        std::vector<std::string> sreq = {
+                            "ENGINE=SQLDELIGHT",
+                            "SPINEL_HOME=" + default_cache_root().string(),
+                            "VERSION=" + sq_ver,
+                            "CLASS=" + db.name,
+                            "PKG=" + db.package_name,
+                            "OUT_COMMON=" + db_out.string(),
+                            "ARG=ROOT_DIR=" + lm.dir.string()
+                        };
+                        if (!db.dialect_coord.empty()) sreq.push_back("ARG=DIALECT=" + db.dialect_coord);
+                        if (offline) sreq.push_back("ARG=OFFLINE=1");
+                        for (const auto& r : native_proj.repos) if (!r.url.empty()) sreq.push_back("REPO=" + r.url);
+                        for (const auto& sd : sq_dirs) sreq.push_back("ARG=SRC_DIR=" + sd.string());
+                        RpcResult sr = worker_rpc(port, "CODEGEN", sreq, !verbose);
+                        if (sr.code == 0 && fs::is_directory(db_out, ec)) {
+                            spinel::save_codegen_sig(sq_sig_file, sq_sig);
+                            for (const auto& e : fs::recursive_directory_iterator(db_out, ec)) {
+                                if (!ec && e.is_regular_file(ec) && e.path().extension() == ".kt") {
+                                    gen_sq_kt.push_back(e.path().string());
+                                }
+                            }
+                            if (verbose) {
+                                std::lock_guard<std::mutex> lk(io_mu);
+                                std::cout << "  [codegen] " << mp << " SQLDELIGHT(" << db.name << ") " << sr.header_line << "\n";
+                            }
+                        } else {
+                            all_ok = false;
+                        }
+                    }
+                }
+                if (all_ok && !gen_sq_kt.empty()) {
+                    sqld_kt = std::move(gen_sq_kt);
+                    spinel_owns_sqldelight = true;
+                }
+            }
+        }
+        if (!spinel_owns_sqldelight) {
+            sqld_kt = find_sqldelight_kt_sources(m.build_dir);
+        }
 
         bool has_prev = fs::exists(manifest_path) && fs::exists(classes_dir) && fs::exists(ic_dir);
         std::map<std::string, std::string> prev_manifest = has_prev ? spinel::load_manifest(manifest_path) : std::map<std::string, std::string>{};
 
         std::map<std::string, std::string> curr_manifest;
         curr_manifest["__CONFIG__"] = spinel::hash_vec_hex(final_cp) + ":" + spinel::hash_vec_hex(m.args)
-                                    + (native_proj.non_transitive_r_class() ? ":ntr1" : ":ntr0");
+                                    + (native_proj.non_transitive_r_class() ? ":ntr1" : ":ntr0")
+                                    + (spinel_owns_sqldelight ? ":sqld1" : ":sqld0");
         std::vector<std::string> all_srcs = std::move(live_srcs);
         all_srcs.insert(all_srcs.end(), sqld_kt.begin(), sqld_kt.end());
         all_srcs.insert(all_srcs.end(), eff_java_sources.begin(), eff_java_sources.end());
@@ -2138,6 +2269,9 @@ int main(int argc, char** argv) {
                     if (offline) rreq.push_back("OFFLINE=1");
                     for (const auto& r : native_proj.repos) {
                         if (!r.url.empty()) rreq.push_back("REPO=" + r.url);
+                    }
+                    for (const auto& ir : native_proj.ivy_repos) {
+                        rreq.push_back("REPO=" + ir.wire_spec());
                     }
                     for (const auto& ex : lm.global_excludes) {
                         rreq.push_back("EXCL=" + ex);
@@ -2426,6 +2560,7 @@ int main(int argc, char** argv) {
                     if (!first) fs_arg << ",";
                     first = false;
                     bool is_common = (common_norm.count(spinel::normalize_path_cmp(s)) > 0) ||
+                        (s.find("gen-sqldelight") != std::string::npos) ||
                         (spinel::path_starts_with_dir(s, m.dir) &&
                          (s.find("/commonMain/") != std::string::npos || s.find("\\commonMain\\") != std::string::npos));
                     if (is_common)
@@ -3701,6 +3836,61 @@ int main(int argc, char** argv) {
         fs::path zip_out = !dist_zip.empty() ? fs::path(dist_zip) : (fs::path(pm.dir) / "build" / (pm.safe + "-dist.zip"));
         fs::create_directories(dist_dir);
 
+        // First-time host CMake configure + build when native-build/CMakeLists.txt exists and build/native-libs is missing
+        spinel::ensure_host_cmake_built(fs::path(pm.dir), sdk_dir, default_cache_root(), verbose);
+
+        // Generic named-configuration resolver (cached per packaging run; supports Ivy repos + offline reuse)
+        std::map<std::string, std::vector<std::string>> resolved_named_cfgs;
+        auto resolve_named_cfg = [&](const std::string& cfg_name) -> const std::vector<std::string>& {
+            auto it = resolved_named_cfgs.find(cfg_name);
+            if (it != resolved_named_cfgs.end()) return it->second;
+            auto& out_files = resolved_named_cfgs[cfg_name];
+            if (!native_proj.modules.count(target)) return out_files;
+            const auto& plm = native_proj.modules.at(target);
+            auto ncit = plm.named_configs.find(cfg_name);
+            if (ncit == plm.named_configs.end() || ncit->second.deps.empty()) return out_files;
+            const auto& nc = ncit->second;
+            std::vector<std::string> nreq = {
+                "SPINEL_HOME=" + default_cache_root().string(),
+                "PLATFORM=jvm",
+                "SCOPE=runtime"
+            };
+            if (offline) nreq.push_back("OFFLINE=1");
+            for (const auto& r : native_proj.repos) if (!r.url.empty()) nreq.push_back("REPO=" + r.url);
+            for (const auto& ir : native_proj.ivy_repos) nreq.push_back("REPO=" + ir.wire_spec());
+            for (const auto& dep : nc.deps) {
+                nreq.push_back("DEP=" + dep + (nc.transitive ? "" : ";notrans"));
+            }
+            RpcResult nr = worker_rpc(port, "RESOLVE_DEPS", nreq, !verbose);
+            if (nr.code == 0) out_files = nr.files;
+            return out_files;
+        };
+
+        // Run any archive-extraction Sync/Copy tasks (`zipTree` from named configs) before copying into dist/
+        if (native_proj.modules.count(target)) {
+            const auto& plm = native_proj.modules.at(target);
+            for (const auto& zr : plm.zip_extracts) {
+                std::error_code zec;
+                if (fs::is_directory(zr.into_dir, zec) && !fs::is_empty(zr.into_dir, zec)) continue;
+                const auto& zfiles = resolve_named_cfg(zr.config_name);
+                for (const auto& zf : zfiles) {
+                    if (!fs::is_regular_file(zf, zec)) continue;
+                    std::vector<std::string> xreq = {
+                        "ARCHIVE=" + zf,
+                        "OUT=" + zr.into_dir
+                    };
+                    for (const auto& inc : zr.includes) xreq.push_back("INCLUDE=" + inc);
+                    for (const auto& exc : zr.excludes) xreq.push_back("EXCLUDE=" + exc);
+                    if (zr.flatten) xreq.push_back("FLATTEN=1");
+                    if (!zr.rename_regex.empty()) xreq.push_back("RENAME=" + zr.rename_regex + "|" + zr.rename_repl);
+                    RpcResult xr = worker_rpc(port, "EXTRACT_ZIP", xreq, !verbose);
+                    if (verbose) {
+                        std::cout << "[spinel] EXTRACT_ZIP (" << zr.task_name << " -> " << zr.into_dir << ") " << xr.header_line << "\n";
+                    }
+                }
+            }
+        }
+
         // Execute any Copy/prepareRelease rules parsed from build.gradle[.kts] (launcher .exe, native/, res/, jre/)
         bool has_dist_native = false;
         if (native_proj.modules.count(target)) {
@@ -3752,13 +3942,17 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Optional jlink trimmed JRE
-        if (!jlink_modules.empty()) {
-            fs::path jre_dir = dist_dir / "runtime";
+        // Optional / script-declared jlink trimmed JRE (writes dist/jre when missing)
+        std::string eff_jlink_mods = jlink_modules;
+        if (eff_jlink_mods.empty() && native_proj.modules.count(target)) {
+            eff_jlink_mods = native_proj.modules.at(target).jlink_modules;
+        }
+        if (!eff_jlink_mods.empty()) {
+            fs::path jre_dir = dist_dir / "jre";
             if (!fs::is_directory(jre_dir)) {
                 auto t_jl0 = std::chrono::steady_clock::now();
                 int jrc = spinel::run_process("jlink", {
-                    "--add-modules", jlink_modules,
+                    "--add-modules", eff_jlink_mods,
                     "--strip-debug", "--no-man-pages", "--no-header-files",
                     "--compress=zip-6",
                     "--output", jre_dir.string()
@@ -3767,7 +3961,7 @@ int main(int argc, char** argv) {
                     std::error_code jec;
                     fs::remove_all(jre_dir, jec);
                     jrc = spinel::run_process("jlink", {
-                        "--add-modules", jlink_modules,
+                        "--add-modules", eff_jlink_mods,
                         "--strip-debug", "--no-man-pages", "--no-header-files",
                         "--compress=2",
                         "--output", jre_dir.string()
@@ -3895,6 +4089,8 @@ int main(int argc, char** argv) {
                     "processedResources/jvm/main",
                     "processedResources/desktop/main",
                     "resources/main",
+                    "generated/moko-resources/desktopMain/res",
+                    "generated/moko-resources/jvmMain/res",
                     "generated/compose/resourceGenerator/preparedResources/commonMain"
                 }) {
                     add_cls_dir(fs::path(dm.build_dir) / bsub);
@@ -3945,8 +4141,153 @@ int main(int argc, char** argv) {
         if (has_resolved_stubs && seen_pkg_jars.insert(spinel::normalize_path_cmp(pm.stubs_output_jar)).second) {
             req.push_back("FIRST_JAR=" + pm.stubs_output_jar);
         }
+
+        auto unpack_aar_if_needed = [&](const std::string& p) -> std::string {
+            if (!spinel::ends_with_ci(p, ".aar") || !fs::is_regular_file(p)) return p;
+            fs::path aar_cache = default_cache_root() / "aar-cache";
+            std::string akey = spinel::hash_str_hex("r1|" + p + "|" + file_stat_sig(p));
+            fs::path unpacked = aar_cache / (akey + ".jar");
+            std::error_code uec;
+            fs::create_directories(aar_cache, uec);
+            if (!fs::is_regular_file(unpacked, uec)) {
+                worker_rpc(port, "UNPACK_AAR", {"AAR=" + p, "OUT=" + unpacked.string(), "SYNTH_R=1"}, true);
+            }
+            return fs::is_regular_file(unpacked, uec) ? unpacked.string() : p;
+        };
+
+        // Dynamic, 100% project-agnostic pre-package pipeline parsed from build.gradle[.kts]:
+        //  1) Custom DefaultTask @TaskAction tasks wired into `lib-first` / `lib` (via RUN_MANAGED_TASK)
+        //  2) Filtered named-config file providers wired into `lib-first` / `lib` (deduplicated to highest version)
+        //  3) Jar repack/strip tasks wired into `lib-first` / `lib` (via REPACK_JAR)
+        if (native_proj.modules.count(target)) {
+            const auto& plm = native_proj.modules.at(target);
+
+            // 1) Pre-package managed DefaultTask tasks
+            for (const auto& mt : plm.managed_tasks) {
+                if (!mt.pre_package || mt.class_name.empty() || mt.output_path.empty()) continue;
+                std::error_code mec;
+                bool need_run = !fs::is_regular_file(mt.output_path, mec);
+                std::map<std::string, std::string> eff_props = mt.props;
+                bool inputs_ok = true;
+                for (const auto& [pname, sel] : mt.config_inputs) {
+                    const auto& cfiles = resolve_named_cfg(sel.config_name);
+                    std::string matched;
+                    for (const auto& cf : cfiles) {
+                        if (!fs::is_regular_file(cf, mec)) continue;
+                        std::string fn = fs::path(cf).filename().string();
+                        bool ok = !sel.match_exact.empty() ? (fn == sel.match_exact)
+                                : (!sel.match_prefix.empty() ? (fn.rfind(sel.match_prefix, 0) == 0) : true);
+                        if (ok) { matched = cf; break; }
+                    }
+                    if (matched.empty()) { inputs_ok = false; break; }
+                    matched = unpack_aar_if_needed(matched);
+                    eff_props[pname] = matched;
+                    if (!need_run) {
+                        auto in_t = fs::last_write_time(matched, mec);
+                        auto out_t = fs::last_write_time(mt.output_path, mec);
+                        if (!mec && in_t > out_t) need_run = true;
+                    }
+                }
+                if (need_run && inputs_ok && !native_proj.build_logic_java_dirs.empty()) {
+                    std::vector<std::string> mreq = {
+                        "SPINEL_HOME=" + default_cache_root().string(),
+                        "CLASS=" + mt.class_name
+                    };
+                    if (offline) mreq.push_back("OFFLINE=1");
+                    for (const auto& r : native_proj.repos) if (!r.url.empty()) mreq.push_back("REPO=" + r.url);
+                    for (const auto& sd : native_proj.build_logic_java_dirs) mreq.push_back("SRC_DIR=" + sd);
+                    for (const auto& bd : native_proj.build_logic_deps) mreq.push_back("DEP=" + bd);
+                    for (const auto& [pk, pv] : eff_props) mreq.push_back("PROP=" + pk + "=" + pv);
+                    RpcResult mr = worker_rpc(port, "RUN_MANAGED_TASK", mreq, !verbose);
+                    if (verbose) {
+                        std::cout << "[spinel] MANAGED_TASK (" << mt.var_name << ") " << mr.header_line << "\n";
+                    }
+                }
+                if (fs::is_regular_file(mt.output_path, mec) &&
+                    seen_pkg_jars.insert(spinel::normalize_path_cmp(mt.output_path)).second) {
+                    req.push_back((mt.into_rel == "lib-first" ? "FIRST_JAR=" : "JAR=") + mt.output_path);
+                }
+            }
+
+            // 2) Filtered named-config file providers (deduplicated per artifact key to highest version)
+            for (const auto& fc : plm.filtered_configs) {
+                if (fc.into_rel.empty()) continue;
+                const auto& cfiles = resolve_named_cfg(fc.config_name);
+                std::map<std::string, std::string> best_by_key;
+                for (const auto& f : cfiles) {
+                    std::error_code fec;
+                    if (!fs::is_regular_file(f, fec) || !spinel::ends_with_ci(f, ".jar")) continue;
+                    std::string fn = fs::path(f).filename().string();
+                    if (!fc.include_prefixes.empty()) {
+                        bool matched = false;
+                        for (const auto& ip : fc.include_prefixes) {
+                            if (fn.rfind(ip, 0) == 0) { matched = true; break; }
+                        }
+                        if (!matched) continue;
+                    }
+                    bool excluded = false;
+                    for (const auto& ep : fc.exclude_prefixes) {
+                        if (fn.rfind(ep, 0) == 0) { excluded = true; break; }
+                    }
+                    if (excluded) continue;
+                    std::string akey = artifact_key(f);
+                    auto bit = best_by_key.find(akey);
+                    if (bit == best_by_key.end() || fn > fs::path(bit->second).filename().string()) {
+                        best_by_key[akey] = f;
+                    }
+                }
+                for (const auto& [_ak, best_f] : best_by_key) {
+                    if (seen_pkg_jars.insert(spinel::normalize_path_cmp(best_f)).second) {
+                        req.push_back((fc.into_rel == "lib-first" ? "FIRST_JAR=" : "JAR=") + best_f);
+                    }
+                }
+            }
+
+            // 3) Jar repack/strip tasks wired into `lib` / `lib-first`
+            for (const auto& rj : plm.repack_jars) {
+                if (rj.into_rel.empty()) continue;
+                const auto& cfiles = resolve_named_cfg(rj.config_name);
+                std::error_code rec;
+                for (const auto& cf : cfiles) {
+                    if (!fs::is_regular_file(cf, rec) || !spinel::ends_with_ci(cf, ".jar")) continue;
+                    std::string fn = fs::path(cf).filename().string();
+                    if (!rj.match_prefix.empty() && fn.rfind(rj.match_prefix, 0) != 0) continue;
+                    fs::path out_j = fs::path(rj.dest_dir) / fn;
+                    bool need_repack = !fs::is_regular_file(out_j, rec);
+                    if (!need_repack) {
+                        auto it = fs::last_write_time(cf, rec);
+                        auto ot = fs::last_write_time(out_j, rec);
+                        if (!rec && it > ot) need_repack = true;
+                    }
+                    if (need_repack) {
+                        std::vector<std::string> rpreq = {"IN=" + cf, "OUT=" + out_j.string()};
+                        for (const auto& ex : rj.excludes) rpreq.push_back("EXCLUDE=" + ex);
+                        RpcResult rpr = worker_rpc(port, "REPACK_JAR", rpreq, !verbose);
+                        if (verbose) {
+                            std::cout << "[spinel] REPACK_JAR (" << rj.var_name << " -> " << fn << ") " << rpr.header_line << "\n";
+                        }
+                    }
+                    if (fs::is_regular_file(out_j, rec) &&
+                        seen_pkg_jars.insert(spinel::normalize_path_cmp(out_j.string())).second) {
+                        req.push_back((rj.into_rel == "lib-first" ? "FIRST_JAR=" : "JAR=") + out_j.string());
+                    }
+                    break;
+                }
+            }
+        }
+
+        std::vector<std::string> lib_excludes;
+        if (native_proj.modules.count(target)) {
+            lib_excludes = native_proj.modules.at(target).pkg_lib_excludes;
+        }
         for (const auto& e : cp_src) {
             if (fs::is_regular_file(e) && spinel::ends_with_ci(e, ".jar") && !is_sibling_build_jar(e)) {
+                std::string fn = fs::path(e).filename().string();
+                bool excl = false;
+                for (const auto& pat : lib_excludes) {
+                    if (matches_ant_glob(fn, pat)) { excl = true; break; }
+                }
+                if (excl) continue;
                 std::string norm = spinel::normalize_path_cmp(e);
                 if (seen_pkg_jars.insert(norm).second) {
                     if (first_jar_paths.count(norm)) req.push_back("FIRST_JAR=" + e);

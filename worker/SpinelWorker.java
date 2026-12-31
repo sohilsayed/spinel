@@ -1119,6 +1119,102 @@ public class SpinelWorker {
                             out.println("LOG:" + t.toString());
                         }
                         out.println("DONE");
+                    } else if (cmd.equals("EXTRACT_ZIP")) {
+                        try {
+                            Path archive = null, outDir = null;
+                            List<String> includes = new ArrayList<>(), excludes = new ArrayList<>();
+                            boolean flatten = false;
+                            String renRegex = "", renRepl = "";
+                            for (String l : lines) {
+                                if (l.startsWith("ARCHIVE=")) archive = Paths.get(l.substring(8));
+                                else if (l.startsWith("OUT=")) outDir = Paths.get(l.substring(4));
+                                else if (l.startsWith("INCLUDE=")) includes.add(l.substring(8));
+                                else if (l.startsWith("EXCLUDE=")) excludes.add(l.substring(8));
+                                else if (l.equals("FLATTEN=1")) flatten = true;
+                                else if (l.startsWith("RENAME=")) {
+                                    String rv = l.substring(7);
+                                    int bar = rv.indexOf('|');
+                                    if (bar > 0) { renRegex = rv.substring(0, bar); renRepl = rv.substring(bar + 1); }
+                                }
+                            }
+                            int cnt = ArchiveOps.extractZip(archive, outDir, includes, excludes, flatten, renRegex, renRepl);
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=" + (cnt >= 0 ? 0 : 1) + " MS=" + ms + " FILES=" + Math.max(0, cnt));
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
+                    } else if (cmd.equals("REPACK_JAR")) {
+                        try {
+                            Path inJar = null, outJar = null;
+                            List<String> excludes = new ArrayList<>();
+                            for (String l : lines) {
+                                if (l.startsWith("IN=")) inJar = Paths.get(l.substring(3));
+                                else if (l.startsWith("OUT=")) outJar = Paths.get(l.substring(4));
+                                else if (l.startsWith("EXCLUDE=")) excludes.add(l.substring(8));
+                            }
+                            int kept = ArchiveOps.repackJar(inJar, outJar, excludes);
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=" + (kept >= 0 ? 0 : 1) + " MS=" + ms + " ENTRIES=" + Math.max(0, kept));
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
+                    } else if (cmd.equals("RUN_MANAGED_TASK")) {
+                        try {
+                            Path spinelHome = null;
+                            boolean offline = false;
+                            String clsName = "", methodName = "";
+                            List<String> repos = new ArrayList<>();
+                            List<Path> srcDirs = new ArrayList<>();
+                            List<Path> cp = new ArrayList<>();
+                            List<String> deps = new ArrayList<>();
+                            Map<String, List<String>> props = new LinkedHashMap<>();
+                            for (String l : lines) {
+                                if (l.startsWith("SPINEL_HOME=")) spinelHome = Paths.get(l.substring(12));
+                                else if (l.equals("OFFLINE=1")) offline = true;
+                                else if (l.startsWith("CLASS=")) clsName = l.substring(6).trim();
+                                else if (l.startsWith("METHOD=")) methodName = l.substring(7).trim();
+                                else if (l.startsWith("REPO=")) repos.add(l.substring(5).trim());
+                                else if (l.startsWith("SRC_DIR=")) srcDirs.add(Paths.get(l.substring(8)));
+                                else if (l.startsWith("CP=")) cp.add(Paths.get(l.substring(3)));
+                                else if (l.startsWith("DEP=")) deps.add(l.substring(4).trim());
+                                else if (l.startsWith("PROP=")) {
+                                    String kv = l.substring(5);
+                                    int eq = kv.indexOf('=');
+                                    if (eq > 0) {
+                                        String k = kv.substring(0, eq).trim();
+                                        String v = kv.substring(eq + 1);
+                                        props.computeIfAbsent(k, x -> new ArrayList<>()).add(v);
+                                    }
+                                }
+                            }
+                            if (spinelHome == null) {
+                                String envSh = System.getenv("SPINEL_HOME");
+                                String guh = System.getenv("GRADLE_USER_HOME");
+                                if (envSh != null && !envSh.isEmpty()) spinelHome = Paths.get(envSh);
+                                else if (guh != null && !guh.isEmpty()) {
+                                    Path gp = Paths.get(guh).getParent();
+                                    spinelHome = (gp != null ? gp : Paths.get(guh)).resolve(".spinel");
+                                } else {
+                                    spinelHome = Paths.get(System.getProperty("user.home", ".")).resolve(".spinel");
+                                }
+                            }
+                            GradleTaskRunner.Result tr = ManagedTaskRunner.runManagedTask(
+                                    spinelHome, repos, offline, srcDirs, cp, deps, clsName, methodName, props);
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=" + tr.code + " MS=" + ms + " " + tr.summary);
+                            for (String lg : tr.logs) out.println("LOG:" + lg);
+                        } catch (Throwable t) {
+                            long ms = (System.nanoTime() - t0) / 1_000_000L;
+                            out.println("CODE=1 MS=" + ms);
+                            out.println("LOG:" + t.toString());
+                        }
+                        out.println("DONE");
                     } else if (cmd.equals("CODEGEN")) {
                         try {
                             String engine = "", pkg = "", clsName = "MR", target = "android", version = "";
@@ -1185,6 +1281,19 @@ public class SpinelWorker {
                                     else if (a.startsWith("EMIT_AAR_R=")) emitAarR = !a.substring(11).equals("0");
                                 }
                                 cr = CodegenRunner.runRClass(rDirs, rTxts, aarFiles, pkg, outCommon, emitAarR);
+                            } else if (engine.equals("SQLDELIGHT") && outCommon != null) {
+                                String dialectCoord = "";
+                                boolean offlineSq = false;
+                                Path rootD = inDir;
+                                List<Path> sqDirs = new ArrayList<>();
+                                if (inDir != null) sqDirs.add(inDir);
+                                for (String a : extraArgs) {
+                                    if (a.startsWith("DIALECT=")) dialectCoord = a.substring(8).trim();
+                                    else if (a.startsWith("SRC_DIR=")) sqDirs.add(Paths.get(a.substring(8)));
+                                    else if (a.startsWith("ROOT_DIR=")) rootD = Paths.get(a.substring(9));
+                                    else if (a.equals("OFFLINE=1")) offlineSq = true;
+                                }
+                                cr = SqlDelightRunner.run(spinelHome, repos, offlineSq, version, dialectCoord, clsName, pkg, rootD, sqDirs, outCommon);
                             } else {
                                 cr = new CodegenRunner.Result(1, "Unsupported or incomplete CODEGEN request: " + engine);
                             }
@@ -1280,7 +1389,8 @@ public class SpinelWorker {
                                     if (parts.length >= 2) {
                                         String g = parts[0], a = parts[1];
                                         String v = parts.length >= 3 ? parts[2] : "";
-                                        roots.add(new MavenResolver.Coord(g, a, v, isPlat, false, transitive, ext, excls));
+                                        String cls = parts.length >= 4 ? parts[3] : "";
+                                        roots.add(new MavenResolver.Coord(g, a, v, isPlat, false, transitive, ext, cls, excls));
                                     }
                                 }
                             }

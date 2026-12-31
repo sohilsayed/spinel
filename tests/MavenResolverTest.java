@@ -352,6 +352,47 @@ public final class MavenResolverTest {
             check(gb.contains("public final com.google.android.material.navigation.NavigationBarView navigationView;"),
                     "tools:viewBindingType preserved across layout and layout-land");
 
+            // 7. Non-transitive KMP umbrella still follows GMM available-at redirect without pulling transitive deps
+            writeArtifact(mods, "org.example", "kmp-notrans", "1.0.0", "kmp-notrans-1.0.0.module", """
+                {
+                  "formatVersion": "1.1",
+                  "component": { "group": "org.example", "module": "kmp-notrans", "version": "1.0.0" },
+                  "variants": [
+                    {
+                      "name": "jvmRuntimeElements",
+                      "attributes": { "org.gradle.category": "library", "org.gradle.usage": "java-runtime", "org.jetbrains.kotlin.platform.type": "jvm" },
+                      "available-at": { "group": "org.example", "module": "kmp-notrans-jvm", "version": "1.0.0" }
+                    }
+                  ]
+                }
+                """);
+            writeArtifact(mods, "org.example", "kmp-notrans-jvm", "1.0.0", "kmp-notrans-jvm-1.0.0.module", """
+                {
+                  "formatVersion": "1.1",
+                  "component": { "group": "org.example", "module": "kmp-notrans-jvm", "version": "1.0.0" },
+                  "variants": [
+                    {
+                      "name": "jvmRuntimeElements",
+                      "attributes": { "org.gradle.category": "library", "org.gradle.usage": "java-runtime", "org.jetbrains.kotlin.platform.type": "jvm" },
+                      "files": [{ "name": "kmp-notrans-jvm-1.0.0.jar" }],
+                      "dependencies": [
+                        { "group": "org.example", "module": "should-not-pull", "version": { "requires": "1.0.0" } }
+                      ]
+                    }
+                  ]
+                }
+                """);
+            writeArtifact(mods, "org.example", "kmp-notrans-jvm", "1.0.0", "kmp-notrans-jvm-1.0.0.jar", "PK");
+            writeArtifact(mods, "org.example", "should-not-pull", "1.0.0", "should-not-pull-1.0.0.jar", "PK");
+            MavenResolver r7 = new MavenResolver(tmpHome, Collections.emptyList(), true, true);
+            MavenResolver.ResolveResult res7 = r7.resolve(
+                    List.of(new MavenResolver.Coord("org.example", "kmp-notrans", "1.0.0", false, false, false, "", Collections.emptySet())),
+                    "jvm", "runtime");
+            check(containsFile(res7.compileFiles, "kmp-notrans-jvm-1.0.0.jar"),
+                    "non-transitive KMP umbrella follows available-at to kmp-notrans-jvm-1.0.0.jar");
+            check(!containsFile(res7.compileFiles, "should-not-pull-1.0.0.jar"),
+                    "non-transitive KMP redirect still blocks transitive dependencies");
+
             if (failures == 0) {
                 System.out.println("[PASS] All MavenResolver GMM 1.1 tests passed!");
             } else {
