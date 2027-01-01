@@ -247,6 +247,8 @@ public final class MavenResolver {
         return gradleFileIndex.get(verKey + ":" + fileName);
     }
 
+    private final Set<String> loggedDownloadErrors = ConcurrentHashMap.newKeySet();
+
     private boolean downloadTo(String url, Path dest) {
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(url))
@@ -262,7 +264,19 @@ public final class MavenResolver {
                 Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
                 return true;
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            String host = URI.create(url).getHost();
+            String errKey = (host != null ? host : url) + ":" + e.getClass().getSimpleName();
+            if (loggedDownloadErrors.add(errKey)) {
+                String msg = e.getMessage();
+                Throwable cause = e.getCause();
+                if (cause != null && cause.getMessage() != null && !cause.getMessage().isEmpty()) {
+                    msg = (msg == null || msg.isEmpty()) ? cause.getMessage() : (msg + " (" + cause.getMessage() + ")");
+                }
+                System.err.println("[spinel maven] WARN: failed to fetch " + url + ": "
+                        + e.getClass().getSimpleName() + (msg != null ? (": " + msg) : ""));
+            }
+        }
         return false;
     }
 

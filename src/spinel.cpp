@@ -237,6 +237,21 @@ static std::string discover_d8_jar(const std::string& build_tools_dir) {
             if (!j.empty()) return j.string();
         }
     }
+    // Also check Spinel's own bootstrap cache (~/.spinel/caches/modules-2/com/android/tools/r8)
+    {
+        fs::path sr8_dir = default_cache_root() / "caches" / "modules-2" / "com" / "android" / "tools" / "r8";
+        if (fs::is_directory(sr8_dir)) {
+            std::vector<std::string> vers;
+            for (const auto& e : fs::directory_iterator(sr8_dir)) {
+                if (e.is_directory()) vers.push_back(e.path().filename().string());
+            }
+            if (!vers.empty()) {
+                std::sort(vers.begin(), vers.end());
+                fs::path j = find_first_jar_in(sr8_dir / vers.back());
+                if (!j.empty()) return j.string();
+            }
+        }
+    }
     if (!build_tools_dir.empty()) {
         fs::path d8_jar = fs::path(build_tools_dir) / "lib" / "d8.jar";
         if (fs::is_regular_file(d8_jar)) return d8_jar.string();
@@ -563,7 +578,9 @@ static bool ensure_worker_running(
             return true;
         }
     }
-    std::cerr << "[spinel] Timed out waiting for SpinelWorker on port " << port << ".\n";
+    std::cerr << "[spinel] Timed out waiting for SpinelWorker on port " << port << ".\n"
+              << "[spinel] Hint: check Java/truststore (JAVA_TOOL_OPTIONS) and worker classes in "
+              << worker_dir.string() << ".\n";
     return false;
 }
 
